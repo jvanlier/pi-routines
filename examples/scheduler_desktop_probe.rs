@@ -54,9 +54,9 @@ mod mac {
             return wrapper::run(reference)
                 .map_err(|_| anyhow::anyhow!("fixture wrapper denied or failed"));
         }
-        let [mode, fixture, node, herdr, hc, pivm, lima] = args.as_slice() else {
+        let [mode, fixture, node, herdr, core_socket, pivm, lima] = args.as_slice() else {
             anyhow::bail!(
-                "usage: scheduler_desktop_probe MODE FIXTURE NODE HERDR_APP HC PIVM LIMACTL"
+                "usage: scheduler_desktop_probe MODE FIXTURE NODE HERDR_APP CORE_SOCKET PIVM LIMACTL"
             );
         };
         let (native_trust, check_only) = match mode.as_str() {
@@ -69,7 +69,11 @@ mod mac {
         let fixture = executable_input(fixture)?;
         let node = executable_input(node)?;
         let herdr = executable_input(herdr)?;
-        let hc = executable_input(hc)?;
+        let core_socket = PathBuf::from(core_socket);
+        ensure!(
+            core_socket.is_absolute(),
+            "expected an absolute Core socket path"
+        );
         let pivm = executable_input(pivm)?;
         let lima = executable_input(lima)?;
         let home = PathBuf::from(env::var_os("HOME").context("missing home")?);
@@ -181,7 +185,7 @@ mod mac {
             database: db,
             desktop_app: herdr,
             desktop_bundle: bundle,
-            core: hc,
+            core_socket,
             pivm,
             approved_repositories: vec![],
         };

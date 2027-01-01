@@ -1,8 +1,8 @@
 //! Direct Desktop allocation and exact Core lookups. No pane input or fallback.
 
 use std::{
-    io::{ErrorKind, Read},
-    os::fd::AsRawFd,
+    io::{ErrorKind, Read, Write},
+    os::{fd::AsRawFd, unix::net::UnixStream},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
@@ -15,7 +15,9 @@ use serde_json::{Value, json};
 
 use super::{
     ObservationLoss,
-    wrapper::{MODE, process_started, valid_reference, verify_process},
+    wrapper::{
+        MODE, local_peer, owned_process_started, process_started, valid_reference, verify_process,
+    },
 };
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
@@ -25,9 +27,9 @@ const MAX_REPLY: usize = 2 * 1024 * 1024;
 #[derive(Clone)]
 pub struct Desktop {
     app: PathBuf,
-    core: PathBuf,
+    core_socket: PathBuf,
     generation: CoreGeneration,
-    guard_gui: bool,
+    gui: Option<ProcessIdentity>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -36,6 +38,8 @@ struct CoreGeneration {
     pid: i32,
     started: (u64, u64),
 }
+
+type ProcessIdentity = (i32, (u64, u64));
 
 #[derive(Deserialize)]
 pub struct Allocation {
@@ -75,42 +79,49 @@ impl ProgramStatus {
 }
 
 impl Desktop {
-    pub(super) fn connect(app: &Path, core: &Path) -> Result<Self> {
+    pub(super) fn connect(
+        app: PathBuf,
+        core_socket: &Path,
+        gui: Option<ProcessIdentity>,
+    ) -> Result<Self> {
         ensure!(
-            app.is_absolute() && core.is_absolute(),
-            "expected absolute Desktop and Core executables"
+            core_socket.is_absolute(),
+            "expected an absolute Core socket path"
         );
-        let core = core.canonicalize()?;
-        let generation = CoreGeneration::observe(&core, COMMAND_TIMEOUT)?;
+        let generation = CoreGeneration::observe(core_socket, COMMAND_TIMEOUT, None)?;
         Ok(Self {
-            app: app.canonicalize()?,
-            core,
+            app,
+            core_socket: core_socket.into(),
             generation,
-            guard_gui: false,
+            gui,
         })
     }
 
     fn verify_generation(&self, timeout: Duration) -> Result<()> {
         verify_process(self.generation.pid, self.generation.started)?;
-        if CoreGeneration::observe(&self.core, timeout)? != self.generation {
+        if CoreGeneration::observe(&self.core_socket, timeout, Some(&self.generation))?
+            != self.generation
+        {
             return Err(ObservationLoss::Identity.into());
         }
         Ok(())
     }
 
-    /// Only connect to an already-running Desktop. Check without invoking
-    /// either Herdr executable; the app binary is itself a launch path.
-    pub fn ready(app: &Path, core: &Path, bundle: &Path) -> Result<Self> {
-        Self::ready_with_presence(app, core, bundle, herdr_running)
+    /// Only use an already-registered Desktop and its already-listening Core.
+    pub fn ready(app: &Path, core_socket: &Path, bundle: &Path) -> Result<Self> {
+        Self::ready_with_lookup(app, core_socket, bundle, registered_gui)
     }
 
-    pub(super) fn ready_with_presence(
+    pub(super) fn ready_with_lookup(
         app: &Path,
-        core: &Path,
+        core_socket: &Path,
         bundle: &Path,
-        mut running: impl FnMut() -> Result<bool>,
+        lookup: impl FnOnce(&Path, &Path) -> Result<Option<ProcessIdentity>>,
     ) -> Result<Self> {
-        require_desktop(running()?)?;
+        ensure!(
+            app.is_absolute() && bundle.is_absolute(),
+            "expected absolute Desktop paths"
+        );
         let bundle = bundle.canonicalize()?;
         let app = app.canonicalize()?;
         ensure!(
@@ -118,11 +129,11 @@ impl Desktop {
                 && app == bundle.join("Contents/MacOS/Herdr"),
             "not the configured Herdr Desktop bundle"
         );
-        require_desktop(running()?)?;
-        json_command(&app, &["ls"])?;
-        require_desktop(running()?)?;
-        let mut desktop = Self::connect(&app, core)?;
-        desktop.guard_gui = true;
+        let gui = lookup(&bundle, &app)?.ok_or(ObservationLoss::DesktopNotRunning)?;
+        let desktop = Self::connect(app, core_socket, Some(gui))?;
+        desktop.app_json(&["ls"])?;
+        desktop.verify_generation(COMMAND_TIMEOUT)?;
+        desktop.check_gui()?;
         Ok(desktop)
     }
 
@@ -190,11 +201,12 @@ impl Desktop {
                 None,
             ),
         };
+        let request = request.to_string();
         self.check_gui()?;
         self.verify_generation(COMMAND_TIMEOUT)?;
         self.check_gui()?;
         creating();
-        let response = json_command(&self.app, &["do", command, &request.to_string()])?;
+        let response = json_command(&self.app, &["do", command, &request])?;
         let result: Allocation =
             serde_json::from_value(response).context("unsupported Desktop create reply")?;
         ensure!(
@@ -209,25 +221,47 @@ impl Desktop {
     }
 
     pub fn terminal(&self, id: &str) -> Result<Terminal> {
-        self.core_terminal(id, &["get", id, "--json"], COMMAND_TIMEOUT)
+        self.core_terminal(id, "terminal.get", json!({"terminal": id}), COMMAND_TIMEOUT)
     }
 
     pub(super) fn observe_terminal(&self, id: &str) -> Result<Terminal> {
-        self.core_terminal(id, &["get", id, "--json"], OBSERVATION_TIMEOUT)
+        self.core_terminal(
+            id,
+            "terminal.get",
+            json!({"terminal": id}),
+            OBSERVATION_TIMEOUT,
+        )
     }
 
     /// Disable native resume before prompt release. Verify the returned fact,
     /// not just command exit. Never change keep on an unverified terminal.
     pub fn disable_recovery(&self, id: &str) -> Result<Terminal> {
-        let result = self.core_terminal(id, &["keep", id, "--off", "--json"], COMMAND_TIMEOUT)?;
+        let result = self.core_terminal(
+            id,
+            "terminal.keep",
+            json!({"terminal": id, "keep": false}),
+            COMMAND_TIMEOUT,
+        )?;
         ensure!(!result.keep, "Core keep is still enabled");
         Ok(result)
     }
 
-    fn core_terminal(&self, id: &str, args: &[&str], timeout: Duration) -> Result<Terminal> {
+    fn core_terminal(
+        &self,
+        id: &str,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Terminal> {
         ensure!(valid_id(id), "invalid Core terminal ID");
         self.verify_generation(timeout)?;
-        let reply = json_command_for(&self.core, args, timeout)?;
+        let (_, reply) = core_rpc(
+            &self.core_socket,
+            method,
+            params,
+            timeout,
+            Some(&self.generation),
+        )?;
         self.verify_generation(timeout)?;
         if reply.get("address").and_then(Value::as_str) == Some(id)
             && reply.get("state").and_then(Value::as_str) == Some("finished")
@@ -248,51 +282,139 @@ impl Desktop {
     }
 
     fn check_gui(&self) -> Result<()> {
-        if self.guard_gui {
-            require_desktop(herdr_running()?)?;
+        if let Some((pid, started)) = self.gui {
+            ensure!(
+                matches!(owned_process_started(pid, &self.app), Ok(current) if current == started),
+                ObservationLoss::DesktopNotRunning
+            );
         }
         Ok(())
     }
 }
 
 impl CoreGeneration {
-    fn observe(core: &Path, timeout: Duration) -> Result<Self> {
-        let status = json_command_for(core, &["server", "status", "--json"], timeout)?;
+    fn observe(socket: &Path, timeout: Duration, expected: Option<&Self>) -> Result<Self> {
+        let ((pid, started), status) =
+            core_rpc(socket, "server.status", json!({}), timeout, expected)?;
         let id = status
             .pointer("/core/id")
             .and_then(Value::as_str)
             .filter(|id| valid_id(id))
             .context("Core status did not identify this Core")?;
-        let pid = status
-            .get("pid")
-            .and_then(Value::as_i64)
-            .and_then(|pid| i32::try_from(pid).ok())
-            .filter(|&pid| pid > 1)
-            .context("Core status did not identify a live process")?;
+        ensure!(
+            status["pid"].as_i64() == Some(i64::from(pid)),
+            "Core status did not match its socket peer"
+        );
         Ok(Self {
             id: id.into(),
             pid,
-            started: process_started(pid)?,
+            started,
         })
     }
 }
 
-fn require_desktop(running: bool) -> Result<()> {
-    ensure!(running, ObservationLoss::DesktopNotRunning);
-    Ok(())
+// Query AppKit, not the process table or an Apple event addressed to Herdr.
+// A CLI invocation of the same executable does not register as this GUI app.
+fn registered_gui(bundle: &Path, app: &Path) -> Result<Option<ProcessIdentity>> {
+    let script = r#"
+ObjC.import('AppKit');
+const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier('dev.herdr.app');
+const matches = [];
+for (let i = 0; i < Number(apps.count); i++) {
+    const app = apps.objectAtIndex(i);
+    // Normal and accessory apps can show windows; prohibited (2) cannot.
+    if (app.isTerminated || !app.isFinishedLaunching || Number(app.activationPolicy) === 2) continue;
+    const bundle = app.bundleURL;
+    const executable = app.executableURL;
+    if (bundle && executable) {
+        matches.push([app.processIdentifier, ObjC.unwrap(bundle.path), ObjC.unwrap(executable.path)]);
+    }
+}
+JSON.stringify(matches);
+"#;
+    let (status, reply) = bounded_command(
+        Path::new("/usr/bin/osascript"),
+        &["-l", "JavaScript", "-e", script],
+    )?;
+    ensure!(status.success(), "cannot query Desktop GUI registration");
+    let registrations: Vec<(i32, PathBuf, PathBuf)> =
+        serde_json::from_slice(&reply).context("invalid Desktop GUI registration reply")?;
+    let mut matched = None;
+    for (pid, registered_bundle, executable) in registrations {
+        if pid > 1
+            && registered_bundle.canonicalize().ok().as_deref() == Some(bundle)
+            && executable.canonicalize().ok().as_deref() == Some(app)
+        {
+            ensure!(matched.is_none(), "ambiguous Desktop GUI registration");
+            matched = Some((pid, owned_process_started(pid, app)?));
+        }
+    }
+    Ok(matched)
 }
 
-fn herdr_running() -> Result<bool> {
-    // SAFETY: geteuid has no preconditions. Only the current user's process counts.
-    let uid = unsafe { libc::geteuid() }.to_string();
-    match bounded_command(Path::new("/usr/bin/pgrep"), &["-u", &uid, "-x", "Herdr"])?
-        .0
-        .code()
-    {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
-        _ => anyhow::bail!("cannot determine whether Desktop is running"),
+// The Core 0.1.23 CLI can bootstrap when its endpoint disappears. Its documented
+// plain-mode socket API never does. Authenticate the connected peer before any RPC.
+fn core_rpc(
+    socket: &Path,
+    method: &str,
+    params: Value,
+    timeout: Duration,
+    expected: Option<&CoreGeneration>,
+) -> Result<(ProcessIdentity, Value)> {
+    let deadline = Instant::now() + timeout;
+    let mut stream = UnixStream::connect(socket).map_err(|error| match error.kind() {
+        ErrorKind::NotFound | ErrorKind::ConnectionRefused if expected.is_some() => {
+            ObservationLoss::Identity
+        }
+        ErrorKind::NotFound | ErrorKind::ConnectionRefused => {
+            ObservationLoss::Evidence("Herdr Core is not listening; open Herdr before a future run")
+        }
+        _ => ObservationLoss::Unavailable("cannot connect to the existing Core socket"),
+    })?;
+    let pid = local_peer(&stream)?;
+    let started = process_started(pid)?;
+    if let Some(expected) = expected {
+        ensure!(
+            (pid, started) == (expected.pid, expected.started),
+            ObservationLoss::Identity
+        );
     }
+    stream.set_write_timeout(Some(timeout))?;
+    writeln!(
+        stream,
+        "{}",
+        json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+    )?;
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 8192];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(!remaining.is_zero(), "Core reply timed out");
+        stream.set_read_timeout(Some(remaining))?;
+        let size = stream.read(&mut buffer)?;
+        ensure!(size > 0, "Core closed without a reply");
+        let end = buffer[..size].iter().position(|&byte| byte == b'\n');
+        let payload = &buffer[..end.unwrap_or(size)];
+        ensure!(
+            bytes.len() + payload.len() <= MAX_REPLY,
+            "Core reply exceeds its size limit"
+        );
+        bytes.extend_from_slice(payload);
+        if end.is_some() {
+            break;
+        }
+    }
+    let mut reply: Value =
+        serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid Core reply"))?;
+    ensure!(
+        reply["jsonrpc"] == "2.0" && reply["id"] == 1 && reply.get("error").is_none(),
+        "Core RPC failed"
+    );
+    let result = reply
+        .as_object_mut()
+        .and_then(|reply| reply.remove("result"))
+        .context("missing Core result")?;
+    Ok(((pid, started), result))
 }
 
 fn json_command(binary: &Path, args: &[&str]) -> Result<Value> {
@@ -398,51 +520,97 @@ impl Terminal {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{cell::Cell, fs, os::unix::fs::PermissionsExt};
+pub(super) mod tests {
+    use std::{
+        cell::Cell,
+        fs,
+        io::{BufRead, BufReader},
+        os::unix::{fs::PermissionsExt, net::UnixListener},
+    };
 
     use super::*;
 
+    pub(in crate::interactive) fn fake_core(cwd: &Path) -> PathBuf {
+        let path = cwd.join("core.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let generation = cwd.join("generation");
+        fs::write(&generation, "first").unwrap();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                if BufReader::new(&stream).read_line(&mut line).unwrap() == 0 {
+                    break;
+                }
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(
+                    request,
+                    json!({"jsonrpc":"2.0","id":1,"method":"server.status","params":{}})
+                );
+                let id = fs::read_to_string(&generation).unwrap();
+                let reply = json!({"jsonrpc":"2.0","id":1,"result":{"core":{"id":id},"pid":std::process::id()}});
+                writeln!(stream, "{reply}").unwrap();
+            }
+        });
+        path
+    }
+
     #[test]
-    fn absent_or_unverified_desktop_never_invokes_desktop_or_core() {
-        let fixture = tempfile::tempdir().unwrap();
+    fn cli_only_or_absent_core_never_launches_desktop_or_core() {
+        let fixture = tempfile::tempdir_in("/private/tmp").unwrap();
         let bundle = fixture.path().join("Herdr.app");
         let app = bundle.join("Contents/MacOS/Herdr");
         let commands = app.with_file_name("commands");
         fs::create_dir_all(app.parent().unwrap()).unwrap();
         fs::write(
             &app,
-            "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$(dirname \"$0\")/commands\"\nprintf '[]\\n'\n",
+            r#"#!/bin/sh
+if [ "$1" = cli ]; then read -r line; exit 0; fi
+printf '%s\n' "$1" >> "$(dirname "$0")/commands"
+"#,
         )
         .unwrap();
         fs::set_permissions(&app, fs::Permissions::from_mode(0o700)).unwrap();
-        let absent = Desktop::ready_with_presence(&app, &app, &bundle, || Ok(false))
-            .err()
+        let mut cli = Command::new(&app)
+            .arg("cli")
+            .stdin(Stdio::piped())
+            .spawn()
             .unwrap();
+        // The socket stands in for a live Core which must not be contacted
+        // while the only Herdr invocation is a CLI with no GUI registration.
+        let socket = fixture.path().join("core.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let absent = Desktop::ready_with_lookup(&app, &socket, &bundle, |_, _| Ok(None));
+        assert!(cli.try_wait().unwrap().is_none());
+        drop(cli.stdin.take());
+        assert!(cli.wait().unwrap().success());
         assert!(matches!(
-            absent.downcast_ref::<ObservationLoss>(),
+            absent.err().unwrap().downcast_ref::<ObservationLoss>(),
             Some(ObservationLoss::DesktopNotRunning)
         ));
-        assert!(
-            Desktop::ready_with_presence(&app, &app, &bundle, || anyhow::bail!(
-                "unknown process state"
-            ))
-            .is_err()
-        );
-        assert!(!commands.exists());
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        drop(listener); // Leave a stale socket file: it is not proof of a live Core.
 
-        let checks = Cell::new(0);
-        let closed_during_readiness = Desktop::ready_with_presence(&app, &app, &bundle, || {
-            checks.set(checks.get() + 1);
-            Ok(checks.get() <= 2)
-        })
-        .err()
-        .unwrap();
-        assert!(matches!(
-            closed_during_readiness.downcast_ref::<ObservationLoss>(),
-            Some(ObservationLoss::DesktopNotRunning)
-        ));
-        assert_eq!(fs::read_to_string(commands).unwrap(), "ls\n");
+        for _ in 0..2 {
+            let missing_core = Desktop::ready_with_lookup(&app, &socket, &bundle, |_, _| {
+                let pid = std::process::id() as i32;
+                Ok(Some((pid, process_started(pid)?)))
+            });
+            assert!(matches!(
+                missing_core
+                    .err()
+                    .unwrap()
+                    .downcast_ref::<ObservationLoss>(),
+                Some(ObservationLoss::Evidence(
+                    "Herdr Core is not listening; open Herdr before a future run"
+                ))
+            ));
+            assert!(!commands.exists());
+            if socket.exists() {
+                fs::remove_file(&socket).unwrap();
+            }
+        }
     }
 
     #[test]
@@ -464,7 +632,7 @@ mod tests {
 
     #[test]
     fn creates_one_local_first_tab_then_requires_its_exact_local_space() {
-        let fixture = tempfile::tempdir().unwrap();
+        let fixture = tempfile::tempdir_in("/private/tmp").unwrap();
         let cwd = fixture.path().canonicalize().unwrap();
         let app = cwd.join("fake-desktop");
         fs::write(
@@ -472,7 +640,6 @@ mod tests {
             r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 1
 case "$1" in
-    server) printf '{"core":{"id":"%s"},"pid":%s}\n' "$(/bin/cat generation)" "$PPID" ;;
     ls) /bin/cat spaces.json ;;
     do) printf '%s\n' "$2" > verb; printf '%s\n' "$3" > request.json
         test ! -f lose-reply || exit 1
@@ -483,8 +650,8 @@ esac
         )
         .unwrap();
         fs::set_permissions(&app, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::write(cwd.join("generation"), "first").unwrap();
-        let mut desktop = Desktop::connect(&app, &app).unwrap();
+        let socket = fake_core(&cwd);
+        let mut desktop = Desktop::connect(app.clone(), &socket, None).unwrap();
         let argv = ["/example/pi-routines".into(), MODE.into(), "a".repeat(32)];
         let listing = cwd.join("spaces.json");
         fs::write(&listing, "[]").unwrap();
@@ -547,7 +714,7 @@ esac
             "original terminal or process identity lost"
         );
         // A separate fresh launch can pin the replacement; the stale handle cannot.
-        Desktop::connect(&app, &app)
+        Desktop::connect(app, &socket, None)
             .unwrap()
             .verify_generation(COMMAND_TIMEOUT)
             .unwrap();
@@ -562,5 +729,6 @@ esac
                 .is_err()
         );
         assert!(!cwd.join("verb").exists());
+        drop(UnixStream::connect(&socket).unwrap());
     }
 }

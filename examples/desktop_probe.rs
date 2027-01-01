@@ -87,7 +87,7 @@ mod mac {
             fixture,
             ledger,
             app,
-            core,
+            core_socket,
             pivm,
             worktree_extension,
             sessions,
@@ -95,7 +95,7 @@ mod mac {
         ] = args.as_slice()
         else {
             anyhow::bail!(
-                "usage: desktop_probe DISPOSABLE_FIXTURE PRIVATE_LEDGER HERDR_APP HC PIVM MOVE_EXTENSION DISPOSABLE_SESSION_ROOT SPACE_NAME"
+                "usage: desktop_probe DISPOSABLE_FIXTURE PRIVATE_LEDGER HERDR_APP CORE_SOCKET PIVM MOVE_EXTENSION DISPOSABLE_SESSION_ROOT SPACE_NAME"
             );
         };
         let fixture = Path::new(fixture).canonicalize()?;
@@ -136,7 +136,7 @@ mod mac {
             .ancestors()
             .nth(3)
             .context("expected Herdr app bundle")?;
-        let mut desktop = Desktop::ready(&app, Path::new(core), bundle)?;
+        let mut desktop = Desktop::ready(&app, Path::new(core_socket), bundle)?;
         let mut assignments = Vec::new();
         for branch in ["move-a", "move-b"] {
             let goal = fixture.join(branch).canonicalize()?;

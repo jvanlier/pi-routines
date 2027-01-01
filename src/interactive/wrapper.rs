@@ -546,7 +546,7 @@ fn directory(reference: &str) -> Result<PathBuf> {
     Ok(Path::new("/private/tmp").join(format!("pr-{reference}")))
 }
 
-fn local_peer(socket: &UnixStream) -> Result<i32> {
+pub(super) fn local_peer(socket: &UnixStream) -> Result<i32> {
     let fd = socket.as_raw_fd();
     let mut uid = 0;
     let mut gid = 0;
@@ -567,13 +567,14 @@ fn local_peer(socket: &UnixStream) -> Result<i32> {
     };
     ensure!(
         valid && len as usize == size_of::<i32>() && pid > 1,
-        "cannot authenticate local wrapper peer"
+        "cannot authenticate local Unix peer"
     );
     Ok(pid)
 }
 
 #[derive(PartialEq, Eq)]
 struct Process {
+    uid: libc::uid_t,
     parent: i32,
     started: (u64, u64),
     binary: PathBuf,
@@ -592,6 +593,16 @@ pub(super) fn process_started(pid: i32) -> Result<(u64, u64)> {
             Err(error)
         }
     }
+}
+
+pub(super) fn owned_process_started(pid: i32, binary: &Path) -> Result<(u64, u64)> {
+    let process = process(pid)?;
+    // SAFETY: geteuid has no preconditions.
+    ensure!(
+        process.uid == unsafe { libc::geteuid() } && process.binary == binary,
+        "Desktop GUI registration does not match the current user's executable"
+    );
+    Ok(process.started)
 }
 
 pub(super) fn verify_process(pid: i32, started: (u64, u64)) -> Result<()> {
@@ -629,6 +640,7 @@ fn process(pid: i32) -> Result<Process> {
     let path = CStr::from_bytes_until_nul(&path).context("invalid host executable path")?;
     let binary = Path::new(std::ffi::OsStr::from_bytes(path.to_bytes())).canonicalize()?;
     Ok(Process {
+        uid: info.pbi_uid,
         parent: info.pbi_ppid as i32,
         started: (info.pbi_start_tvsec, info.pbi_start_tvusec),
         binary,

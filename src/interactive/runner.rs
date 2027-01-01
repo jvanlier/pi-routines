@@ -57,7 +57,8 @@ pub struct Config {
     pub database: PathBuf,
     pub desktop_app: PathBuf,
     pub desktop_bundle: PathBuf,
-    pub core: PathBuf,
+    /// Absolute Unix socket for the existing Core used by this Desktop profile.
+    pub core_socket: PathBuf,
     pub pivm: PathBuf,
     /// Explicit owner opt-ins, constructed by the trusted host embedding.
     pub approved_repositories: Vec<RepositoryApproval>,
@@ -65,7 +66,7 @@ pub struct Config {
 
 impl Config {
     fn ready_desktop(&self) -> Result<Desktop> {
-        Desktop::ready(&self.desktop_app, &self.core, &self.desktop_bundle)
+        Desktop::ready(&self.desktop_app, &self.core_socket, &self.desktop_bundle)
     }
 }
 

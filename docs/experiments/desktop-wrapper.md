@@ -32,7 +32,7 @@ The authorized trial ran `--run-verified-disposable` once with `PI_ENABLE` unset
 
 Check mode starts neither Desktop nor PiVM. It verifies the known fixture, installed tool/base fingerprints, unused VM identity and the expected four `--no-handoffs` mount mappings. The live example independently verifies the same guest mountpoints and exclusion of `.handoffs` using the scoped non-starting connection.
 
-Offline preparation and verification from the repository root (use the installed pinned Rust toolchain):
+Offline preparation and verification from the repository root (use the installed pinned Rust toolchain). Set `core_socket` to the operator-verified absolute Unix endpoint of the Core used by the target Desktop profile. The check-only mode does not connect to it; do not run `hc` to discover it.
 
 ```sh
 cargo build --locked --features desktop-fixtures --example scheduler_desktop_probe
@@ -42,7 +42,7 @@ for branch in move-a move-b; do
     /usr/bin/git -C "$fixture/main" -c core.hooksPath=/dev/null worktree add -b "$branch" "$fixture/$branch"
 done
 target/debug/examples/scheduler_desktop_probe --check-verified-disposable "$fixture" \
-  "$(command -v node)" "$(command -v herdr-app)" "$(command -v hc)" \
+  "$(command -v node)" "$(command -v herdr-app)" "${core_socket:?set the verified Core socket}" \
   "$(command -v pivm)" "$(command -v limactl)"
 ```
 
@@ -66,17 +66,16 @@ Use the same build and fresh fixture preparation above, in the dedicated login. 
 
 ```sh
 target/debug/examples/scheduler_desktop_probe --check-native-trust-disposable "$fixture" \
-  "$(command -v node)" "$(command -v herdr-app)" "$(command -v hc)" \
+  "$(command -v node)" "$(command -v herdr-app)" "${core_socket:?set the verified Core socket}" \
   "$(command -v pivm)" "$(command -v limactl)"
 ```
 
 Only after that check passes, with consent covering the single nonsecret synthetic invocation, native popup observation, disposable mounts and exact-ID cleanup, run the same command with `--run-native-trust-disposable` and prefix it with `env -u PI_ENABLE`. This uses production PiVM options: `--no-handoffs`, neither trust override, and no fixture `--approve`. The wrapper rejects a different Core login home. The example sends one synthetic scheduler event and never answers the dialog. Pass evidence is the original fixture terminal's native permission event entering `Waiting`, no attached session or first work, and a suspended persisted startup budget. The driver reports the exact terminal and stops its monitor without inventing an outcome. If work starts, a different wait appears, or the scope is ambiguous, stop and do not retry.
 
-Close without selecting any dialog option. With `ledger` and `terminal` set to the private ledger path and exact terminal printed by this invocation, use only those saved IDs:
+With the same disposable Desktop still open, close the fixture tab without selecting any dialog option. With `ledger` and `terminal` set to the private ledger path and exact terminal printed by this invocation, use only those saved IDs. Desktop 0.1.21's `ls` and `do` commands fail if the window closes; neither opens it.
 
 ```sh
 test "$(/usr/bin/id -un)" = pi-routines-fixture || exit 1
-/usr/bin/pgrep -u "$(/usr/bin/id -u)" -x Herdr >/dev/null || exit 1
 scope="$ledger/verified-scope.json"
 space=$(jq -er '"routines-scheduler-" + .suffix' "$scope")
 tab=$(herdr-app ls | jq -er --arg space "$space" --arg terminal "$terminal" '
@@ -94,12 +93,12 @@ Stop on any ambiguous scope, command reply, tab identity or VM identity; never g
 
 ## Desktop startup: warm-only acceptance
 
-The owner superseded the #9 cold auto-start criterion for this deployment. A closed Desktop stays closed. Before invoking Desktop or Core, the adapter checks Desktop presence for the current macOS user. Absence records a terminal non-start with a sanitized reason, no prompt release and no retry of the consumed tick. #13 should alert on that failure. The fake regressions cover absence or loss during readiness, zero launch commands when absent, and a later independent routine proceeding.
+The owner superseded the #9 cold auto-start criterion for this deployment. The adapter checks `NSRunningApplication` registration for `dev.herdr.app`, the exact configured bundle and executable, and the current user's process identity. It checks Core by connecting to the configured existing socket, not by using `hc server status`, which can start Core on macOS. A missing registration or absent listener is a finalized non-start with a sanitized reason, no prompt release and no retry of the consumed tick. #13 should alert on these failures. Offline fakes cover a CLI-only invocation, a missing or stale Core socket, no Herdr command in either case, and a later independent routine proceeding. Neither service was started for these checks.
 
-For historical context, inspection of Desktop 0.1.21's embedded help found no attach-only launch option. Core 0.1.23's embedded guide describes Desktop startup through a one-shot launchd job with a direct-child fallback. The prior cold qualification was not run; cold Desktop startup is not part of this deployment's acceptance. The earlier #2 inert reattachment evidence is unchanged.
+The tagged [Desktop 0.1.21 client](https://github.com/herdrdev/herdr-app/blob/v0.1.21/src/control.rs) shows that `ls` and `do` only connect to a window control socket; the adapter never invokes the bare launcher. [Core 0.1.23's socket API](https://github.com/herdrdev/herdr-core/tree/v0.1.23/schema#connecting) has no bootstrap path for the RPCs used here. The embedding must point the Desktop client and Core socket at the same profile. The last GUI and Core checks cannot be atomic with Desktop's handling of a create. If the owner quits in that gap, the client can fail to connect, lose the reply, or reach a window still processing the request as it quits. Allocation may have happened; the scheduler does not retry and does not grant from an ambiguous reply or a changed Core. The supported Desktop commands do not reopen the app in that gap. While still alive, Desktop has its own reconnect loop using auto-start-capable `hc connect`; Core loss can therefore make Desktop itself start Core, including while Desktop is quitting. A concurrent reconnect or external restart is not prevented by this adapter. Cold qualification was not run and the earlier #2 inert reattachment evidence is unchanged.
 
 ## Earlier fixture reproduction boundary
 
-`cargo build --locked --features desktop-fixtures --example desktop_probe` builds the opt-in driver; it does not run anything. Default builds do not expose the fixture approval API or accept a fixture approval recipe. The driver requires a fresh [prepared Desktop fixture](desktop.md#prepare-no-rust-or-app-required), two disposable Worktrunk targets (`move-a` and `move-b`), a private host ledger outside every guest mount, absolute local Herdr/Core/PiVM executables, the installed move extension and the verified disposable VM's expected session directory. The dedicated space name is derived from the fixture suffix (see the example's usage). Before running, verify the installed version, mount scope, exact unused VM identity, matching base and fixture worktree paths, and obtain owner authorization for the exact setup and inference. Do not copy prompts or logs into the repository. Never rerun with an existing ledger or reuse a reference. If startup evidence is missing, close only known synthetic tabs and investigate without replaying the assignment.
+`cargo build --locked --features desktop-fixtures --example desktop_probe` builds the opt-in driver; it does not run anything. Default builds do not expose the fixture approval API or accept a fixture approval recipe. The driver requires a fresh [prepared Desktop fixture](desktop.md#prepare-no-rust-or-app-required), two disposable Worktrunk targets (`move-a` and `move-b`), a private host ledger outside every guest mount, absolute local Desktop and PiVM executables, the verified Core socket, the installed move extension and the verified disposable VM's expected session directory. The dedicated space name is derived from the fixture suffix (see the example's usage). Before running, verify the installed version, mount scope, exact unused VM identity, matching base and fixture worktree paths, and obtain owner authorization for the exact setup and inference. Do not copy prompts or logs into the repository. Never rerun with an existing ledger or reuse a reference. If startup evidence is missing, close only known synthetic tabs and investigate without replaying the assignment.
 
 The fixture restricts tools and discovery and loads its observer explicitly. Its bounded `session_start` gate demonstrates that Pi allows the host to arm a rebuilt runtime before its continuation, not before project resources load. The observer is separate from the #8 outcome writer, but both run in the same trusted fixture guest; the filesystem is not authentication against a malicious guest. The fixture's `--approve` applies across both runtimes in the same process and was authorized only for this disposable trial. The warm trial exercised the flag and same-repository handoff with synthetic code; it did not exercise the later [host-owned repository opt-in](../sessions.md#p9-status-production-launch-parked). That opt-in verifies the approved repository and rejects out-of-scope routes known to the host. A launch check or post-move observation does not constrain Pi's process-wide override if another command or extension changes runtimes outside the verified route. The [adapter](../sessions.md#p9-status-production-launch-parked) implements warm-only readiness, a serialized worker, a verified-scope requirement, and runtime monitoring. The closed-Desktop gate and native trust observation were verified offline; the warm scheduler-path trial above exercised launch and handoff live with fixture-only approval. Offline coverage includes a delayed reader on a small nonblocking socket buffer, exact terminal redemption and Core-generation denial, an ambiguous create reply, and the persisted trust budget. The production resolver's mount inventory and native trust reporting still require acceptance verification before deployment. Do not use the test driver as a launch service.

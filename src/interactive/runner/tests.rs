@@ -271,7 +271,7 @@ fn leading_at_prompt_is_recorded_as_non_start_before_queueing() {
 
 #[test]
 fn worker_settles_closed_desktop_and_keeps_lost_create_excluded_without_replay() {
-    let private = tempfile::tempdir().unwrap();
+    let private = tempfile::tempdir_in("/private/tmp").unwrap();
     let home = private.path().canonicalize().unwrap();
     fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
     let workspace = tempfile::tempdir().unwrap();
@@ -290,7 +290,6 @@ fn worker_settles_closed_desktop_and_keeps_lost_create_excluded_without_replay()
 cd "$(dirname "$0")" || exit 1
 case "$1" in
     ls) printf '[]\n' ;;
-    server) printf '{"core":{"id":"synthetic-core"},"pid":%s}\n' "$PPID" ;;
     do) printf '%s\n' "$2" >> create-attempts; exit 1 ;;
     *) exit 2 ;;
 esac
@@ -305,13 +304,14 @@ esac
     let guest_root = workspace.clone();
     let cli = app.clone();
     let first = std::cell::Cell::new(true);
+    let core_socket = crate::interactive::desktop::tests::fake_core(&home);
     let launcher = InteractiveLauncher::with_desktop(
         Config {
             home: home.clone(),
             database: db,
             desktop_app: app.clone(),
             desktop_bundle: bundle,
-            core: app.clone(),
+            core_socket: core_socket.clone(),
             pivm,
             approved_repositories: vec![],
         },
@@ -336,14 +336,14 @@ esac
         None,
         move |config| {
             if first.replace(false) {
-                Desktop::ready_with_presence(
+                Desktop::ready_with_lookup(
                     &config.desktop_app,
-                    &config.core,
+                    &config.core_socket,
                     &config.desktop_bundle,
-                    || Ok(false),
+                    |_, _| Ok(None),
                 )
             } else {
-                Desktop::connect(&config.desktop_app, &config.core)
+                Desktop::connect(config.desktop_app.clone(), &config.core_socket, None)
             }
         },
     )
@@ -484,4 +484,5 @@ esac
             .collect::<Vec<_>>(),
         [executions[1]]
     );
+    drop(std::os::unix::net::UnixStream::connect(&core_socket).unwrap());
 }
