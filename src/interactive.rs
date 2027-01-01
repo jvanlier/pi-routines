@@ -19,9 +19,13 @@ pub mod runner;
 pub mod wrapper;
 
 #[cfg(target_os = "macos")]
+const DESKTOP_NOT_RUNNING: &str = "Herdr Desktop is not running; open it before a future run";
+
+#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug)]
 enum ObservationLoss {
     Identity,
+    DesktopNotRunning,
     StartupTimeout,
     HandoffTimeout,
     AttachmentTimeout,
@@ -36,6 +40,7 @@ impl std::fmt::Display for ObservationLoss {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         out.write_str(match self {
             Self::Identity => "original terminal or process identity lost",
+            Self::DesktopNotRunning => DESKTOP_NOT_RUNNING,
             Self::StartupTimeout => "interactive startup timed out",
             Self::HandoffTimeout => "interactive worktree handoff timed out",
             Self::AttachmentTimeout => "Pi runtime attachment timed out",

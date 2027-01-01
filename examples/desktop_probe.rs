@@ -131,7 +131,12 @@ mod mac {
             .create_new(true)
             .open(&state)?;
         let mut store = Store::open(&state)?;
-        let mut desktop = Desktop::new(Path::new(app), Path::new(core))?;
+        let app = Path::new(app).canonicalize()?;
+        let bundle = app
+            .ancestors()
+            .nth(3)
+            .context("expected Herdr app bundle")?;
+        let mut desktop = Desktop::ready(&app, Path::new(core), bundle)?;
         let mut assignments = Vec::new();
         for branch in ["move-a", "move-b"] {
             let goal = fixture.join(branch).canonicalize()?;

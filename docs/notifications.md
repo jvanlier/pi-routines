@@ -10,6 +10,8 @@ Use macOS Notification Center for the logged-in owner. No external account, netw
 | First skipped tick per blocking assignment                                              | Notify once, not on subsequent overlaps                                   |
 | Start, success, stale skip or confirmed user cancellation                               | Stay silent                                                               |
 
+#13 should alert on the warm-only adapter's finalized Desktop-not-running failure even though no tab or guest session exists. Use the execution ID and sanitized reason from the durable failure event; do not retry the consumed tick. #9 records the outcome but does not send notifications.
+
 Example: **home:journal needs input · #142** — Choose the highlights to keep. `pi-routines open 142`.
 
 Use the CLI for navigation. Click actions are not required. Avoid prompts, transcripts, raw errors or sensitive summaries on the lock screen. Persist notification attempts by execution, event type and wait episode. Suppress stale reminders after resume or completion. Report delivery errors separately without changing the outcome or retrying agent work.

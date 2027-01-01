@@ -270,12 +270,13 @@ fn leading_at_prompt_is_recorded_as_non_start_before_queueing() {
 }
 
 #[test]
-fn worker_keeps_lost_create_excluded_without_retrying_or_blocking_another_job() {
+fn worker_settles_closed_desktop_and_keeps_lost_create_excluded_without_replay() {
     let private = tempfile::tempdir().unwrap();
     let home = private.path().canonicalize().unwrap();
     fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let workspace = workspace.path().canonicalize().unwrap();
+    fs::create_dir(workspace.join("closed")).unwrap();
     fs::create_dir(workspace.join("accepted")).unwrap();
     fs::create_dir(workspace.join("rejected")).unwrap();
     let db = home.join("state.sqlite");
@@ -303,6 +304,7 @@ esac
     let agent_root = agent.path().canonicalize().unwrap();
     let guest_root = workspace.clone();
     let cli = app.clone();
+    let first = std::cell::Cell::new(true);
     let launcher = InteractiveLauncher::with_desktop(
         Config {
             home: home.clone(),
@@ -332,10 +334,21 @@ esac
         },
         None,
         None,
-        |config| Desktop::new(&config.desktop_app, &config.core),
+        move |config| {
+            if first.replace(false) {
+                Desktop::ready_with_presence(
+                    &config.desktop_app,
+                    &config.core,
+                    &config.desktop_bundle,
+                    || Ok(false),
+                )
+            } else {
+                Desktop::connect(&config.desktop_app, &config.core)
+            }
+        },
     )
     .unwrap();
-    let definitions: Vec<_> = ["accepted", "rejected"]
+    let definitions: Vec<_> = ["closed", "accepted", "rejected"]
         .into_iter()
         .map(|name| {
             let body = format!(
@@ -358,7 +371,7 @@ esac
                 revision: "synthetic",
                 routines: &definitions,
             },
-            now(),
+            now() - 1,
         )
         .unwrap();
     let mut executions = Vec::new();
@@ -379,8 +392,9 @@ esac
                     name: id.name(),
                 },
                 1,
-                Trigger::Manual {
-                    reference_at: reference,
+                Trigger::Scheduled {
+                    tick: reference,
+                    stale: false,
                 },
                 reference,
             )
@@ -416,12 +430,39 @@ esac
     }
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
-        let first = store.execution(executions[0]).unwrap().unwrap();
-        let second = store.execution(executions[1]).unwrap().unwrap();
-        if first.status == Status::Failed && second.status == Status::Failed {
-            assert!(first.unresolved);
-            assert!(!second.unresolved);
-            assert!(first.terminal_ref.is_none());
+        let closed = store.execution(executions[0]).unwrap().unwrap();
+        let uncertain = store.execution(executions[1]).unwrap().unwrap();
+        let rejected = store.execution(executions[2]).unwrap().unwrap();
+        if [closed.status, uncertain.status, rejected.status] == [Status::Failed; 3] {
+            assert!(uncertain.unresolved && uncertain.terminal_ref.is_none());
+            assert!(!rejected.unresolved);
+            assert!(
+                !closed.unresolved
+                    && closed.terminal_ref.is_none()
+                    && closed.finalized_at.is_some()
+            );
+            assert!(store.outcome_timing(closed.id).unwrap().is_none());
+            let events = store.events(closed.id).unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].kind, "failed");
+            assert_eq!(events[0].detail, DESKTOP_NOT_RUNNING);
+            assert_eq!(
+                store
+                    .claim(
+                        store::RoutineId {
+                            source: "fixture",
+                            name: "closed"
+                        },
+                        1,
+                        Trigger::Scheduled {
+                            tick: closed.tick.unwrap(),
+                            stale: false
+                        },
+                        now(),
+                    )
+                    .unwrap(),
+                Claim::AlreadyHandled
+            );
             break;
         }
         assert!(
@@ -441,6 +482,6 @@ esac
             .iter()
             .map(|row| row.id)
             .collect::<Vec<_>>(),
-        [executions[0]]
+        [executions[1]]
     );
 }

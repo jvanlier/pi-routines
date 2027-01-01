@@ -20,7 +20,7 @@ Use the scheduled instant for prompts even when execution is late. Consider the 
 
 ## 4. Track assignments, not terminal lifetimes
 
-Open Herdr Desktop by default, or run headless explicitly. Neither idle nor exit zero establishes success. Combine scheduled-only structured Pi reports with independent lifecycle evidence. Human input keeps work unfinished. Keep completed tabs open. Prefer a missed assignment over duplicating unknown side effects. PiVM remains the sandbox.
+Use an already-running Herdr Desktop by default, or run headless explicitly. A closed Desktop stays closed; an interactive occurrence records a non-start without falling back to headless. Neither idle nor exit zero establishes success. Combine scheduled-only structured Pi reports with independent lifecycle evidence. Human input keeps work unfinished. Keep completed tabs open. Prefer a missed assignment over duplicating unknown side effects. PiVM remains the sandbox.
 
 ## 5. Local control and alerts
 

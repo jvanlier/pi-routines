@@ -17,7 +17,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ObservationLoss, PendingLaunch, Selectors,
+    DESKTOP_NOT_RUNNING, ObservationLoss, PendingLaunch, Selectors,
     desktop::{Desktop, OBSERVATION_TIMEOUT, bounded_command_for},
     monitor::{HostTerminal, Monitor},
     preflight,
@@ -61,6 +61,12 @@ pub struct Config {
     pub pivm: PathBuf,
     /// Explicit owner opt-ins, constructed by the trusted host embedding.
     pub approved_repositories: Vec<RepositoryApproval>,
+}
+
+impl Config {
+    fn ready_desktop(&self) -> Result<Desktop> {
+        Desktop::ready(&self.desktop_app, &self.core, &self.desktop_bundle)
+    }
 }
 
 /// In-memory owner approval for one local Git common directory. A path reused
@@ -164,9 +170,7 @@ impl InteractiveLauncher {
         config: Config,
         scope: impl Fn(&Path) -> Result<GuestScope> + Send + 'static,
     ) -> Result<Self> {
-        Self::with_desktop(config, scope, None, None, |config| {
-            Desktop::ready(&config.desktop_app, &config.core, &config.desktop_bundle)
-        })
+        Self::with_desktop(config, scope, None, None, Config::ready_desktop)
     }
 
     /// Opt-in only for an operator-verified disposable `prepare.sh` fixture.
@@ -178,9 +182,13 @@ impl InteractiveLauncher {
         installed_move: PathBuf,
     ) -> Result<Self> {
         let installed_move = installed_move.canonicalize()?;
-        Self::with_desktop(config, scope, Some(installed_move), None, |config| {
-            Desktop::ready_existing(&config.desktop_app, &config.core, &config.desktop_bundle)
-        })
+        Self::with_desktop(
+            config,
+            scope,
+            Some(installed_move),
+            None,
+            Config::ready_desktop,
+        )
     }
 
     /// Isolated warm-Desktop trust qualification using production PiVM options.
@@ -194,9 +202,7 @@ impl InteractiveLauncher {
             home == Path::new("/Users/pi-routines-fixture"),
             "native trust fixture requires the dedicated disposable login"
         );
-        Self::with_desktop(config, scope, None, Some(home), |config| {
-            Desktop::ready_existing(&config.desktop_app, &config.core, &config.desktop_bundle)
-        })
+        Self::with_desktop(config, scope, None, Some(home), Config::ready_desktop)
     }
 
     fn with_desktop(
@@ -252,6 +258,9 @@ impl InteractiveLauncher {
                             "missing fresh launch intent"
                         );
                         check_startup_budget(row.claimed_at)?;
+                        // Observe Desktop presence before scope resolution or Core allocation.
+                        // This generation is pinned for the assignment, never adopted mid-launch.
+                        let mut desktop = open_desktop(&config)?;
                         let mut guest = scope(&job.cwd)?;
                         guest.validate(&job.cwd, &database)?;
                         let repo_approval =
@@ -262,9 +271,6 @@ impl InteractiveLauncher {
                             }
                             None => (guest.repo_identity()?, expected_home.clone()),
                         };
-                        // Refresh only before each new create. The monitor pins
-                        // this generation; it never adopts a replacement Core.
-                        let mut desktop = open_desktop(&config)?;
                         let monitor_store = Store::open(&database)?;
                         let channel = store.arm_outcomes(row.id, &guest.workspace)?;
                         armed_mount = Some(guest.workspace.clone());
@@ -400,6 +406,11 @@ fn fail(store: &mut Store, id: i64, creating: bool, error: &anyhow::Error) {
         "interactive startup timed out before allocation"
     } else if creating {
         "Desktop allocation or grant uncertain"
+    } else if matches!(
+        error.downcast_ref::<ObservationLoss>(),
+        Some(ObservationLoss::DesktopNotRunning)
+    ) {
+        DESKTOP_NOT_RUNNING
     } else if let Some(ObservationLoss::Evidence(detail)) = error.downcast_ref::<ObservationLoss>()
     {
         detail

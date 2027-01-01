@@ -75,8 +75,7 @@ impl ProgramStatus {
 }
 
 impl Desktop {
-    /// Both executables are host-side tools supplied by the owner, not a routine.
-    pub fn new(app: &Path, core: &Path) -> Result<Self> {
+    pub(super) fn connect(app: &Path, core: &Path) -> Result<Self> {
         ensure!(
             app.is_absolute() && core.is_absolute(),
             "expected absolute Desktop and Core executables"
@@ -99,56 +98,30 @@ impl Desktop {
         Ok(())
     }
 
-    /// Wait for command readiness. Launch the verified app bundle at most once,
-    /// only when no Herdr process is observed, using a non-activating open.
-    pub(super) fn ready(app: &Path, core: &Path, bundle: &Path) -> Result<Self> {
-        Self::ready_mode(app, core, bundle, true)
+    /// Only connect to an already-running Desktop. Check without invoking
+    /// either Herdr executable; the app binary is itself a launch path.
+    pub fn ready(app: &Path, core: &Path, bundle: &Path) -> Result<Self> {
+        Self::ready_with_presence(app, core, bundle, herdr_running)
     }
 
-    #[cfg(feature = "desktop-fixtures")]
-    pub(super) fn ready_existing(app: &Path, core: &Path, bundle: &Path) -> Result<Self> {
-        Self::ready_mode(app, core, bundle, false)
-    }
-
-    fn ready_mode(app: &Path, core: &Path, bundle: &Path, allow_start: bool) -> Result<Self> {
+    pub(super) fn ready_with_presence(
+        app: &Path,
+        core: &Path,
+        bundle: &Path,
+        mut running: impl FnMut() -> Result<bool>,
+    ) -> Result<Self> {
+        require_desktop(running()?)?;
         let bundle = bundle.canonicalize()?;
         let app = app.canonicalize()?;
-        let core = core.canonicalize()?;
         ensure!(
             bundle.extension().is_some_and(|ext| ext == "app")
                 && app == bundle.join("Contents/MacOS/Herdr"),
             "not the configured Herdr Desktop bundle"
         );
-        await_ready(
-            || {
-                json_command(&app, &["ls"]).is_ok()
-                    && CoreGeneration::observe(&core, COMMAND_TIMEOUT).is_ok()
-            },
-            herdr_running,
-            || {
-                ensure!(allow_start, "fixture requires an already-running Desktop");
-                if herdr_running()? {
-                    return Ok(());
-                }
-                ensure!(
-                    bounded_command(
-                        Path::new("/usr/bin/open"),
-                        &[
-                            "-g",
-                            "-j",
-                            "-a",
-                            bundle.to_str().context("unsupported bundle path")?
-                        ]
-                    )?
-                    .0
-                    .success(),
-                    "cannot start Desktop in background"
-                );
-                Ok(())
-            },
-            Duration::from_secs(30),
-        )?;
-        let mut desktop = Self::new(&app, &core)?;
+        require_desktop(running()?)?;
+        json_command(&app, &["ls"])?;
+        require_desktop(running()?)?;
+        let mut desktop = Self::connect(&app, core)?;
         desktop.guard_gui = true;
         Ok(desktop)
     }
@@ -181,6 +154,7 @@ impl Desktop {
             cwd.canonicalize().ok().as_deref() == Some(cwd) && cwd.is_dir(),
             "Desktop cwd is no longer the validated directory"
         );
+        self.check_gui()?;
         self.verify_generation(COMMAND_TIMEOUT)?;
         let listing = self.app_json(&["ls"])?;
         let spaces = listing
@@ -216,10 +190,9 @@ impl Desktop {
                 None,
             ),
         };
+        self.check_gui()?;
         self.verify_generation(COMMAND_TIMEOUT)?;
-        if self.guard_gui {
-            ensure!(herdr_running()?, "Desktop is no longer running");
-        }
+        self.check_gui()?;
         creating();
         let response = json_command(&self.app, &["do", command, &request.to_string()])?;
         let result: Allocation =
@@ -270,10 +243,15 @@ impl Desktop {
     }
 
     fn app_json(&self, args: &[&str]) -> Result<Value> {
-        if self.guard_gui {
-            ensure!(herdr_running()?, "Desktop is no longer running");
-        }
+        self.check_gui()?;
         json_command(&self.app, args)
+    }
+
+    fn check_gui(&self) -> Result<()> {
+        if self.guard_gui {
+            require_desktop(herdr_running()?)?;
+        }
+        Ok(())
     }
 }
 
@@ -299,28 +277,9 @@ impl CoreGeneration {
     }
 }
 
-fn await_ready(
-    mut probe: impl FnMut() -> bool,
-    mut running: impl FnMut() -> Result<bool>,
-    open: impl FnOnce() -> Result<()>,
-    limit: Duration,
-) -> Result<()> {
-    // Executing the GUI binary without an active app is itself a launch path.
-    if running()? {
-        if probe() {
-            return Ok(());
-        }
-    } else {
-        open()?;
-    }
-    let deadline = Instant::now() + limit;
-    while Instant::now() < deadline {
-        if running()? && probe() {
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(150));
-    }
-    anyhow::bail!("Desktop did not become ready")
+fn require_desktop(running: bool) -> Result<()> {
+    ensure!(running, ObservationLoss::DesktopNotRunning);
+    Ok(())
 }
 
 fn herdr_running() -> Result<bool> {
@@ -445,46 +404,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cold_start_opens_once_and_never_opens_when_already_running() {
-        let probes = Cell::new(0);
-        let opens = Cell::new(0);
-        await_ready(
-            || {
-                assert_eq!(
-                    opens.get(),
-                    1,
-                    "GUI command was invoked before a confirmed start"
-                );
-                probes.set(probes.get() + 1);
-                probes.get() == 3
-            },
-            || Ok(opens.get() > 0),
-            || {
-                opens.set(opens.get() + 1);
-                Ok(())
-            },
-            Duration::from_secs(1),
+    fn absent_or_unverified_desktop_never_invokes_desktop_or_core() {
+        let fixture = tempfile::tempdir().unwrap();
+        let bundle = fixture.path().join("Herdr.app");
+        let app = bundle.join("Contents/MacOS/Herdr");
+        let commands = app.with_file_name("commands");
+        fs::create_dir_all(app.parent().unwrap()).unwrap();
+        fs::write(
+            &app,
+            "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$(dirname \"$0\")/commands\"\nprintf '[]\\n'\n",
         )
         .unwrap();
-        assert_eq!(opens.get(), 1);
+        fs::set_permissions(&app, fs::Permissions::from_mode(0o700)).unwrap();
+        let absent = Desktop::ready_with_presence(&app, &app, &bundle, || Ok(false))
+            .err()
+            .unwrap();
+        assert!(matches!(
+            absent.downcast_ref::<ObservationLoss>(),
+            Some(ObservationLoss::DesktopNotRunning)
+        ));
         assert!(
-            await_ready(
-                || false,
-                || Ok(true),
-                || panic!("must not reopen Desktop"),
-                Duration::ZERO
-            )
+            Desktop::ready_with_presence(&app, &app, &bundle, || anyhow::bail!(
+                "unknown process state"
+            ))
             .is_err()
         );
-        assert!(
-            await_ready(
-                || panic!("must not invoke GUI binary on an inconclusive presence check"),
-                || anyhow::bail!("unknown process state"),
-                || panic!("must not open on uncertainty"),
-                Duration::ZERO
-            )
-            .is_err()
-        );
+        assert!(!commands.exists());
+
+        let checks = Cell::new(0);
+        let closed_during_readiness = Desktop::ready_with_presence(&app, &app, &bundle, || {
+            checks.set(checks.get() + 1);
+            Ok(checks.get() <= 2)
+        })
+        .err()
+        .unwrap();
+        assert!(matches!(
+            closed_during_readiness.downcast_ref::<ObservationLoss>(),
+            Some(ObservationLoss::DesktopNotRunning)
+        ));
+        assert_eq!(fs::read_to_string(commands).unwrap(), "ls\n");
     }
 
     #[test]
@@ -526,7 +484,7 @@ esac
         .unwrap();
         fs::set_permissions(&app, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(cwd.join("generation"), "first").unwrap();
-        let mut desktop = Desktop::new(&app, &app).unwrap();
+        let mut desktop = Desktop::connect(&app, &app).unwrap();
         let argv = ["/example/pi-routines".into(), MODE.into(), "a".repeat(32)];
         let listing = cwd.join("spaces.json");
         fs::write(&listing, "[]").unwrap();
@@ -589,7 +547,7 @@ esac
             "original terminal or process identity lost"
         );
         // A separate fresh launch can pin the replacement; the stale handle cannot.
-        Desktop::new(&app, &app)
+        Desktop::connect(&app, &app)
             .unwrap()
             .verify_generation(COMMAND_TIMEOUT)
             .unwrap();
