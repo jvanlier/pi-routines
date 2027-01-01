@@ -27,6 +27,7 @@ for fixture in "$first" "$second"; do
     token=${fixture##*.}
     [ "$(git_read --git-dir="$fixture/.git" rev-parse --is-bare-repository)" = true ]
     [ "$(git_read -C "$fixture/main" rev-parse --abbrev-ref HEAD)" = main ]
+    [ "$(git_read -C "$fixture/main" rev-list --count HEAD)" = 1 ]
     [ "$(git_read -C "$fixture/main" status --porcelain)" = '' ]
     [ "$(git_read -C "$fixture/main" remote)" = '' ]
     [ "$(git_read --git-dir="$fixture/.git" for-each-ref --format='%(refname:short)')" = main ]

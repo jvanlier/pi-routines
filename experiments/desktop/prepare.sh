@@ -7,8 +7,9 @@ if [ "$#" -ne 0 ]; then
 fi
 
 umask 077
-root=$(mktemp -d /tmp/pi-routines-desktop.XXXXXXXX)
-root=$(cd "$root" && pwd -P)
+temp=$(mktemp -d /tmp/pi-routines-desktop.XXXXXXXX)
+trap 'rm -rf -- "$temp"' EXIT
+root=$(cd "$temp" && pwd -P)
 token=${root##*.}
 mkdir "$root/git-home" "$root/prompts"
 
@@ -54,14 +55,15 @@ for branch in move-a move-b; do
         'If a prerequisite is missing or the move fails, report it and stop; do not retry.' > "$root/prompts/$branch.txt"
 done
 
-for case_name in question close; do
-    printf 'desktop-%s-%s: without calling tools, ask me to choose red or blue.' \
+printf 'desktop-%s-question: without calling tools, ask me to choose red or blue.' "$token" \
+    > "$root/prompts/question.txt"
+for case_name in close abort; do
+    printf 'desktop-%s-%s: without calling tools, spell out the integers one through five hundred with one per line.' \
         "$token" "$case_name" > "$root/prompts/$case_name.txt"
 done
-printf 'desktop-%s-abort: without calling tools, spell out the integers one through five hundred with one per line.' \
-    "$token" > "$root/prompts/abort.txt"
 for invalid in slot resource; do
     printf 'desktop-%s-bad-%s: without calling tools, reply with this execution marker.' \
         "$token" "$invalid" > "$root/prompts/bad-$invalid.txt"
 done
 printf '%s\n' "$root"
+trap - EXIT
