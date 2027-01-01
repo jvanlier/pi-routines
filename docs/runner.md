@@ -20,6 +20,12 @@ Keep the schema small. Enforce unique scheduled occurrences by routine and absol
 3. Attach observed terminal, process and session evidence. Accept only correlated transitions, ignore duplicates and persist finalization before notifying. Store references rather than full conversations or raw prompt content.
 4. Reconcile incomplete evidence on restart. SQLite cannot make external side effects transactional. A crash after intent is not permission to replay. See [recovery](lifecycle.md).
 
+### Store implementation boundary
+
+`src/store.rs` accepts validated, complete definition records and a canonical Git common directory supplied by the caller. It opens only the private database. The source generation protects a claim against a concurrent redeploy between reading the definition and dispatch. A schedule or timezone change resets the activation cutoff, not the handled-tick high-water mark. Manual claims leave both unchanged.
+
+A claim pins the definition before rendering. Only a successful `authorize_launch` grants permission for the initial external launch; a prior intent is not reusable. On restart, reconcile `unsettled` assignments before scheduling. The store persists ordered evidence, finalization and notification attempts, but does not judge guest correlation, liveness, render prompts, send notifications or start sessions.
+
 ## Trust boundaries
 
 - Trust the single user, reviewed routine files and executable. PiVM remains the sandbox, not a substitute for reviewing prompts with authenticated tools. Do not add a separate agent permission framework.

@@ -1,0 +1,749 @@
+//! Daemon-owned SQLite state. Callers validate and canonicalize input before deploying,
+//! and correlate and sanitize evidence before writing it. This module does no external work.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::path::Path;
+use std::time::Duration;
+
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior::Immediate, params};
+
+const MIGRATIONS: &[&str] = &[include_str!("store/001.sql")];
+
+#[cfg(test)]
+#[path = "store/tests.rs"]
+mod tests;
+
+#[derive(Debug)]
+pub enum Error {
+    Sql(rusqlite::Error),
+    SchemaVersion(i64),
+    Invalid(&'static str),
+    AliasConflict,
+    RepositoryConflict,
+    RemovalBlocked { name: String, execution: i64 },
+    NotDeployed,
+    SnapshotChanged,
+    NoExecution,
+    InvalidTransition,
+    EvidenceSequence { expected: i64 },
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(value: rusqlite::Error) -> Self {
+        Self::Sql(value)
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sql(error) => error.fmt(f),
+            Self::SchemaVersion(version) => write!(f, "unsupported schema version {version}"),
+            Self::Invalid(field) => write!(f, "invalid {field}"),
+            Self::AliasConflict => f.write_str("alias is bound to another repository"),
+            Self::RepositoryConflict => {
+                f.write_str("repository already registered under another alias")
+            }
+            Self::RemovalBlocked { name, execution } => {
+                write!(
+                    f,
+                    "cannot remove {name}: execution {execution} is active or unresolved"
+                )
+            }
+            Self::NotDeployed => f.write_str("routine is not deployed"),
+            Self::SnapshotChanged => f.write_str("snapshot changed; reread the deployment"),
+            Self::NoExecution => f.write_str("execution not found"),
+            Self::InvalidTransition => f.write_str("invalid execution transition"),
+            Self::EvidenceSequence { expected } => {
+                write!(f, "expected evidence sequence {expected}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Sql(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Clone, Copy, Debug)]
+pub struct RoutineId<'a> {
+    pub source: &'a str,
+    pub name: &'a str,
+}
+
+/// Validated input; the complete definition is opaque to the store. Schedule and
+/// timezone are normalized values used to detect changes that reset activation.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Definition {
+    pub name: String,
+    pub schedule: String,
+    pub timezone: String,
+    pub body: String,
+}
+
+pub struct Snapshot<'a> {
+    pub alias: &'a str,
+    /// Already canonicalized Git common directory. Never opened by the store.
+    pub repository: &'a Path,
+    pub revision: &'a str,
+    pub routines: &'a [Definition],
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DeploymentChanges {
+    pub added: Vec<String>,
+    pub changed: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+/// Timestamps and ticks are UTC Unix seconds throughout the store.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DeployedRoutine {
+    pub source: String,
+    pub revision: String,
+    pub generation: i64,
+    pub definition: Definition,
+    pub activated_at: i64,
+    pub checkpoint: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Trigger {
+    Manual {
+        reference_at: i64,
+    },
+    /// Eligibility other than activation/overlap/checkpoint is computed by the scheduler.
+    Scheduled {
+        tick: i64,
+        stale: bool,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Claim {
+    Claimed(i64),
+    Blocked(i64),
+    AlreadyHandled,
+    BeforeActivation,
+    SkippedOverlap { execution: i64, blocked_by: i64 },
+    SkippedStale(i64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Status {
+    Starting = 0,
+    Working = 1,
+    Waiting = 2,
+    Stopping = 3,
+    Succeeded = 4,
+    Failed = 5,
+    Cancelled = 6,
+    SkippedOverlap = 7,
+    SkippedStale = 8,
+}
+
+impl Status {
+    fn read(row: &Row<'_>, column: &str) -> rusqlite::Result<Self> {
+        match row.get::<_, u8>(column)? {
+            0 => Ok(Self::Starting),
+            1 => Ok(Self::Working),
+            2 => Ok(Self::Waiting),
+            3 => Ok(Self::Stopping),
+            4 => Ok(Self::Succeeded),
+            5 => Ok(Self::Failed),
+            6 => Ok(Self::Cancelled),
+            7 => Ok(Self::SkippedOverlap),
+            8 => Ok(Self::SkippedStale),
+            _ => Err(rusqlite::Error::InvalidQuery),
+        }
+    }
+
+    fn active(self) -> bool {
+        matches!(
+            self,
+            Self::Starting | Self::Working | Self::Waiting | Self::Stopping
+        )
+    }
+
+    fn permits(self, next: Self) -> bool {
+        use Status::*;
+        matches!(
+            (self, next),
+            (Starting | Waiting, Working)
+                | (Starting | Working, Waiting)
+                | (Starting | Working | Waiting, Stopping)
+                | (Starting | Working | Waiting | Stopping, Failed)
+                | (Working, Succeeded)
+                | (Stopping, Cancelled)
+        )
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Execution {
+    pub id: i64,
+    pub source: String,
+    pub revision: String,
+    pub definition: Definition,
+    pub tick: Option<i64>,
+    pub reference_at: i64,
+    pub claimed_at: i64,
+    pub status: Status,
+    pub unresolved: bool,
+    pub blocked_by: Option<i64>,
+    pub intent_at: Option<i64>,
+    pub prompt_digest: Option<String>,
+    pub terminal_ref: Option<String>,
+    pub process_ref: Option<String>,
+    pub session_ref: Option<String>,
+    pub finalized_at: Option<i64>,
+}
+
+pub enum EventKind<'a> {
+    Observation(&'a str),
+    Terminal(&'a str),
+    Process(&'a str),
+    Session(&'a str),
+    Transition {
+        to: Status,
+        unresolved: bool,
+    },
+    /// Caller has verified absence or acquired audited owner confirmation.
+    Resolution {
+        actor: &'a str,
+    },
+}
+
+pub struct Evidence<'a> {
+    /// Next durable sequence for this execution (one-based). Transport deduplication
+    /// and turn correlation are the caller's responsibility.
+    pub sequence: i64,
+    pub turn: Option<i64>,
+    pub at: i64,
+    pub kind: EventKind<'a>,
+    pub detail: &'a str,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct StoredEvent {
+    pub sequence: i64,
+    pub turn: Option<i64>,
+    pub at: i64,
+    pub kind: String,
+    /// Observed reference or, for a resolution, the resolving actor.
+    pub value: Option<String>,
+    pub detail: String,
+}
+
+#[derive(Clone, Copy)]
+pub enum Notice {
+    Wait(i64),
+    Reminder(i64),
+    Overlap,
+    Failure,
+}
+
+impl Notice {
+    fn key(self) -> (u8, i64) {
+        match self {
+            Self::Wait(episode) => (0, episode),
+            Self::Reminder(episode) => (1, episode),
+            Self::Overlap => (2, 0),
+            Self::Failure => (3, 0),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Delivery {
+    Attempted,
+    Delivered,
+    Failed,
+}
+
+pub struct Store(Connection);
+
+impl Store {
+    /// Open a database in a daemon-owned private directory. No source checkout is required.
+    pub fn open(path: &Path) -> Result<Self> {
+        let mut connection = Connection::open(path)?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        connection.pragma_update(None, "foreign_keys", true)?;
+        connection.pragma_update(None, "synchronous", "FULL")?;
+        let tx = connection.transaction_with_behavior(Immediate)?;
+        let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let applied = usize::try_from(version)
+            .ok()
+            .filter(|&version| version <= MIGRATIONS.len())
+            .ok_or(Error::SchemaVersion(version))?;
+        for (index, sql) in MIGRATIONS.iter().enumerate().skip(applied) {
+            tx.execute_batch(sql)?;
+            tx.pragma_update(None, "user_version", (index + 1) as i64)?;
+        }
+        tx.commit()?;
+        Ok(Self(connection))
+    }
+
+    /// Replace exactly one source snapshot. `at` is the activation instant, not a tick.
+    /// Existing executions retain copied definitions and revisions.
+    pub fn deploy(&mut self, snapshot: Snapshot<'_>, at: i64) -> Result<DeploymentChanges> {
+        let Snapshot {
+            alias,
+            repository,
+            revision,
+            routines,
+        } = snapshot;
+        if !valid_id(alias) || !repository.is_absolute() || revision.is_empty() {
+            return Err(Error::Invalid("source mapping"));
+        }
+        let mut names = BTreeSet::new();
+        for def in routines {
+            if !valid_id(&def.name)
+                || !names.insert(def.name.as_str())
+                || def.schedule.is_empty()
+                || def.timezone.is_empty()
+                || def.body.is_empty()
+            {
+                return Err(Error::Invalid("snapshot definition"));
+            }
+        }
+        let repository = repository.as_os_str().as_encoded_bytes();
+        let tx = self.0.transaction_with_behavior(Immediate)?;
+        let current: Option<(Vec<u8>, String)> = tx
+            .query_row(
+                "SELECT repository, revision FROM sources WHERE alias = ?1",
+                [alias],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((bound, active_revision)) = current {
+            if bound != repository {
+                return Err(Error::AliasConflict);
+            }
+            if active_revision == revision {
+                return Ok(DeploymentChanges::default());
+            }
+            tx.execute(
+                "UPDATE sources SET revision = ?2, generation = generation + 1 WHERE alias = ?1",
+                params![alias, revision],
+            )?;
+        } else {
+            if tx
+                .query_row(
+                    "SELECT 1 FROM sources WHERE repository = ?1",
+                    [repository],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some()
+            {
+                return Err(Error::RepositoryConflict);
+            }
+            tx.execute(
+                "INSERT INTO sources VALUES (?1, ?2, ?3, 1)",
+                params![alias, repository, revision],
+            )?;
+        }
+
+        let mut previous = {
+            let mut query = tx.prepare(
+                "SELECT name, schedule, timezone, definition FROM routines WHERE source = ?1",
+            )?;
+            query
+                .query_map([alias], read_definition)?
+                .map(|row| row.map(|def| (def.name.clone(), def)))
+                .collect::<rusqlite::Result<BTreeMap<_, _>>>()?
+        };
+        let mut changes = DeploymentChanges::default();
+        for def in routines {
+            match previous.remove(&def.name) {
+                None => changes.added.push(def.name.clone()),
+                Some(old) if &old != def => changes.changed.push(def.name.clone()),
+                _ => continue,
+            }
+            tx.execute(
+                "INSERT INTO routines VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(source, name) DO UPDATE SET
+                    activated_at = CASE WHEN schedule != excluded.schedule OR timezone != excluded.timezone
+                                        THEN excluded.activated_at ELSE activated_at END,
+                    schedule = excluded.schedule, timezone = excluded.timezone, definition = excluded.definition",
+                params![alias, def.name, def.schedule, def.timezone, def.body, at],
+            )?;
+        }
+        for name in previous.into_keys() {
+            if let Some(execution) = blocker(
+                &tx,
+                RoutineId {
+                    source: alias,
+                    name: &name,
+                },
+            )? {
+                return Err(Error::RemovalBlocked { name, execution });
+            }
+            tx.execute(
+                "DELETE FROM routines WHERE source = ?1 AND name = ?2",
+                params![alias, name],
+            )?;
+            changes.removed.push(name);
+        }
+        tx.commit()?;
+        Ok(changes)
+    }
+
+    pub fn routines(&self) -> Result<Vec<DeployedRoutine>> {
+        let mut query = self.0.prepare(
+            "SELECT r.*, s.revision, s.generation, c.tick FROM routines r
+             JOIN sources s ON s.alias = r.source
+             LEFT JOIN checkpoints c USING (source, name) ORDER BY r.source, r.name",
+        )?;
+        Ok(query
+            .query_map([], |row| {
+                Ok(DeployedRoutine {
+                    source: row.get("source")?,
+                    revision: row.get("revision")?,
+                    generation: row.get("generation")?,
+                    definition: read_definition(row)?,
+                    activated_at: row.get("activated_at")?,
+                    checkpoint: row.get("tick")?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Claim against the snapshot read by the caller. A deployment between tick
+    /// calculation and dispatch requires recalculation, not consuming an old tick.
+    pub fn claim(
+        &mut self,
+        id: RoutineId<'_>,
+        generation: i64,
+        trigger: Trigger,
+        now: i64,
+    ) -> Result<Claim> {
+        let tx = self.0.transaction_with_behavior(Immediate)?;
+        let (current, activated_at): (i64, i64) = tx.query_row(
+            "SELECT s.generation, r.activated_at FROM routines r JOIN sources s ON s.alias = r.source
+             WHERE r.source = ?1 AND r.name = ?2",
+            params![id.source, id.name],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?.ok_or(Error::NotDeployed)?;
+        if current != generation {
+            return Err(Error::SnapshotChanged);
+        }
+        let blocked_by = blocker(&tx, id)?;
+        let (tick, reference_at, status) = match trigger {
+            Trigger::Manual { reference_at } => {
+                if let Some(execution) = blocked_by {
+                    return Ok(Claim::Blocked(execution));
+                }
+                (None, reference_at, Status::Starting)
+            }
+            Trigger::Scheduled { tick, stale } => {
+                if tick > now {
+                    return Err(Error::Invalid("future tick"));
+                }
+                if tx
+                    .query_row(
+                        "SELECT 1 FROM checkpoints WHERE source = ?1 AND name = ?2 AND tick >= ?3",
+                        params![id.source, id.name, tick],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some()
+                {
+                    return Ok(Claim::AlreadyHandled);
+                }
+                if tick <= activated_at {
+                    return Ok(Claim::BeforeActivation);
+                }
+                let status = if stale {
+                    Status::SkippedStale
+                } else if blocked_by.is_some() {
+                    Status::SkippedOverlap
+                } else {
+                    Status::Starting
+                };
+                tx.execute(
+                    "INSERT INTO checkpoints VALUES (?1, ?2, ?3) ON CONFLICT(source, name) DO UPDATE SET tick = excluded.tick",
+                    params![id.source, id.name, tick],
+                )?;
+                (Some(tick), tick, status)
+            }
+        };
+        let overlap = blocked_by.filter(|_| status == Status::SkippedOverlap);
+        tx.execute(
+            "INSERT INTO executions (source, name, revision, definition, schedule, timezone,
+                tick, reference_at, claimed_at, status, blocked_by, finalized_at)
+             SELECT r.source, r.name, s.revision, r.definition, r.schedule, r.timezone,
+                ?3, ?4, ?5, ?6, ?7, ?8 FROM routines r JOIN sources s ON s.alias = r.source
+             WHERE r.source = ?1 AND r.name = ?2",
+            params![
+                id.source,
+                id.name,
+                tick,
+                reference_at,
+                now,
+                status as u8,
+                overlap,
+                (!status.active()).then_some(now)
+            ],
+        )?;
+        let execution = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(match status {
+            Status::SkippedStale => Claim::SkippedStale(execution),
+            _ => match overlap {
+                Some(blocked_by) => Claim::SkippedOverlap {
+                    execution,
+                    blocked_by,
+                },
+                None => Claim::Claimed(execution),
+            },
+        })
+    }
+
+    pub fn execution(&self, id: i64) -> Result<Option<Execution>> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT * FROM executions WHERE id = ?1",
+                [id],
+                read_execution,
+            )
+            .optional()?)
+    }
+
+    pub fn unsettled(&self) -> Result<Vec<Execution>> {
+        let mut query = self.0.prepare(
+            "SELECT * FROM executions WHERE status IN (0, 1, 2, 3) OR unresolved = 1 ORDER BY id",
+        )?;
+        Ok(query
+            .query_map([], read_execution)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The caller may invoke the launcher only after this returns `true`. A
+    /// persisted intent, including one found after a restart, never authorizes replay.
+    pub fn authorize_launch(&mut self, id: i64, digest: &str, at: i64) -> Result<bool> {
+        if !bounded(digest, 256) {
+            return Err(Error::Invalid("prompt digest"));
+        }
+        let tx = self.0.transaction_with_behavior(Immediate)?;
+        let updated = tx.execute(
+            "UPDATE executions SET intent_at = ?2, prompt_digest = ?3
+             WHERE id = ?1 AND status = 0 AND intent_at IS NULL",
+            params![id, at, digest],
+        )?;
+        tx.commit()?;
+        Ok(updated == 1)
+    }
+
+    /// Persist the event and its effects together. The lifecycle monitor decides
+    /// whether independent evidence suffices for a transition (e.g. success).
+    /// After finalization, only trusted recovery may add observations or references
+    /// to an unresolved execution; it cannot change the finished outcome.
+    pub fn record(&mut self, id: i64, evidence: Evidence<'_>) -> Result<()> {
+        let Evidence {
+            sequence,
+            turn,
+            at,
+            kind,
+            detail,
+        } = evidence;
+        if detail.len() > 1024 || detail.chars().any(char::is_control) {
+            return Err(Error::Invalid("evidence detail"));
+        }
+        let tx = self.0.transaction_with_behavior(Immediate)?;
+        let (status, unresolved, intent): (Status, bool, bool) = tx
+            .query_row(
+                "SELECT status, unresolved, intent_at IS NOT NULL FROM executions WHERE id = ?1",
+                [id],
+                |row| Ok((Status::read(row, "status")?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?
+            .ok_or(Error::NoExecution)?;
+        let expected = tx.query_row(
+            "SELECT COALESCE(MAX(sequence), 0) + 1 FROM events WHERE execution = ?1",
+            [id],
+            |row| row.get::<_, i64>(0),
+        )?;
+        if sequence != expected {
+            return Err(Error::EvidenceSequence { expected });
+        }
+        let (label, value) = match kind {
+            EventKind::Resolution { actor } if unresolved => {
+                if !bounded(actor, 256) || detail.trim().is_empty() {
+                    return Err(Error::Invalid("resolution evidence"));
+                }
+                tx.execute("UPDATE executions SET unresolved = 0 WHERE id = ?1", [id])?;
+                ("resolved", Some(actor))
+            }
+            _ if !status.active() && !unresolved => return Err(Error::InvalidTransition),
+            EventKind::Transition { to, unresolved } => {
+                if !status.permits(to)
+                    || (unresolved && (to != Status::Failed || !intent))
+                    || (status == Status::Stopping && to == Status::Failed && !unresolved)
+                    || (!intent && matches!(to, Status::Working | Status::Waiting))
+                {
+                    return Err(Error::InvalidTransition);
+                }
+                tx.execute(
+                    "UPDATE executions SET status = ?2, unresolved = ?3, finalized_at = ?4 WHERE id = ?1",
+                    params![id, to as u8, unresolved, (!to.active()).then_some(at)],
+                )?;
+                let label = match (to, unresolved) {
+                    (Status::Working, _) => "working",
+                    (Status::Waiting, _) => "waiting",
+                    (Status::Stopping, _) => "stopping",
+                    (Status::Succeeded, _) => "succeeded",
+                    (Status::Failed, false) => "failed",
+                    (Status::Failed, true) => "failed_unresolved",
+                    (Status::Cancelled, _) => "cancelled",
+                    _ => return Err(Error::InvalidTransition),
+                };
+                (label, None)
+            }
+            EventKind::Observation(label) if bounded(label, 64) => ("observation", Some(label)),
+            EventKind::Terminal(reference)
+            | EventKind::Process(reference)
+            | EventKind::Session(reference)
+                if intent && bounded(reference, 512) =>
+            {
+                let (label, sql) = match kind {
+                    EventKind::Terminal(_) => (
+                        "terminal",
+                        "UPDATE executions SET terminal_ref = ?2 WHERE id = ?1",
+                    ),
+                    EventKind::Process(_) => (
+                        "process",
+                        "UPDATE executions SET process_ref = ?2 WHERE id = ?1",
+                    ),
+                    _ => (
+                        "session",
+                        "UPDATE executions SET session_ref = ?2 WHERE id = ?1",
+                    ),
+                };
+                tx.execute(sql, params![id, reference])?;
+                (label, Some(reference))
+            }
+            EventKind::Resolution { .. } => return Err(Error::InvalidTransition),
+            _ => return Err(Error::Invalid("evidence kind or reference")),
+        };
+        tx.execute(
+            "INSERT INTO events VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![id, sequence, turn, at, label, value, detail],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn events(&self, id: i64) -> Result<Vec<StoredEvent>> {
+        let mut query = self.0.prepare(
+            "SELECT sequence, turn, at, kind, value, detail FROM events WHERE execution = ?1 ORDER BY sequence",
+        )?;
+        Ok(query
+            .query_map([id], |row| {
+                Ok(StoredEvent {
+                    sequence: row.get(0)?,
+                    turn: row.get(1)?,
+                    at: row.get(2)?,
+                    kind: row.get(3)?,
+                    value: row.get(4)?,
+                    detail: row.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Reserve exactly one delivery attempt per key, before calling the external sink.
+    /// A crash before recording its result leaves Attempted and does not retry delivery.
+    pub fn begin_notice(&mut self, id: i64, notice: Notice, at: i64) -> Result<bool> {
+        let (kind, episode) = notice.key();
+        let tx = self.0.transaction_with_behavior(Immediate)?;
+        let inserted = tx.execute(
+            "INSERT INTO notifications (execution, kind, episode, attempted_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(execution, kind, episode) DO NOTHING",
+            params![id, kind, episode, at],
+        )?;
+        tx.commit()?;
+        Ok(inserted == 1)
+    }
+
+    pub fn finish_notice(&mut self, id: i64, notice: Notice, delivered: bool) -> Result<bool> {
+        let (kind, episode) = notice.key();
+        Ok(self.0.execute(
+            "UPDATE notifications SET state = ?4 WHERE execution = ?1 AND kind = ?2 AND episode = ?3 AND state = 0",
+            params![id, kind, episode, if delivered { 1 } else { 2 }],
+        )? == 1)
+    }
+
+    pub fn delivery(&self, id: i64, notice: Notice) -> Result<Option<Delivery>> {
+        let (kind, episode) = notice.key();
+        Ok(self.0.query_row(
+            "SELECT state FROM notifications WHERE execution = ?1 AND kind = ?2 AND episode = ?3",
+            params![id, kind, episode],
+            |row| match row.get::<_, u8>(0)? {
+                0 => Ok(Delivery::Attempted),
+                1 => Ok(Delivery::Delivered),
+                2 => Ok(Delivery::Failed),
+                _ => Err(rusqlite::Error::InvalidQuery),
+            },
+        ).optional()?)
+    }
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
+fn bounded(value: &str, max: usize) -> bool {
+    !value.trim().is_empty() && value.len() <= max && !value.chars().any(char::is_control)
+}
+
+fn blocker(conn: &Connection, id: RoutineId<'_>) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        "SELECT id FROM executions WHERE source = ?1 AND name = ?2 AND (status IN (0, 1, 2, 3) OR unresolved = 1)",
+        params![id.source, id.name], |row| row.get(0),
+    ).optional()
+}
+
+fn read_definition(row: &Row<'_>) -> rusqlite::Result<Definition> {
+    Ok(Definition {
+        name: row.get("name")?,
+        schedule: row.get("schedule")?,
+        timezone: row.get("timezone")?,
+        body: row.get("definition")?,
+    })
+}
+
+fn read_execution(row: &Row<'_>) -> rusqlite::Result<Execution> {
+    Ok(Execution {
+        id: row.get("id")?,
+        source: row.get("source")?,
+        revision: row.get("revision")?,
+        definition: read_definition(row)?,
+        tick: row.get("tick")?,
+        reference_at: row.get("reference_at")?,
+        claimed_at: row.get("claimed_at")?,
+        status: Status::read(row, "status")?,
+        unresolved: row.get("unresolved")?,
+        blocked_by: row.get("blocked_by")?,
+        intent_at: row.get("intent_at")?,
+        prompt_digest: row.get("prompt_digest")?,
+        terminal_ref: row.get("terminal_ref")?,
+        process_ref: row.get("process_ref")?,
+        session_ref: row.get("session_ref")?,
+        finalized_at: row.get("finalized_at")?,
+    })
+}
