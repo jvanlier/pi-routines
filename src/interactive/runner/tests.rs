@@ -10,6 +10,38 @@ use crate::{
 };
 
 #[test]
+fn guest_paths_translate_only_under_the_pinned_mount_and_future_mounts_reject_symlinks() {
+    assert_eq!(
+        scoped_path(
+            Path::new("/guest/mount/topic"),
+            Path::new("/guest/mount"),
+            Path::new("/host/fixture")
+        )
+        .unwrap(),
+        Path::new("/host/fixture/topic")
+    );
+    for path in [
+        "/guest/mount-other/topic",
+        "/guest/mount/../other",
+        "/host/fixture/topic",
+    ] {
+        assert!(
+            scoped_path(
+                Path::new(path),
+                Path::new("/guest/mount"),
+                Path::new("/host/fixture")
+            )
+            .is_err()
+        );
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    assert!(check_planned_path(&root.join("fresh-vm/agent")).is_ok());
+    std::os::unix::fs::symlink(&root, root.join("redirect")).unwrap();
+    assert!(check_planned_path(&root.join("redirect/agent")).is_err());
+}
+
+#[test]
 fn worker_keeps_lost_create_excluded_without_retrying_or_blocking_another_job() {
     let private = tempfile::tempdir().unwrap();
     let home = private.path().canonicalize().unwrap();
@@ -39,9 +71,11 @@ esac
     fs::set_permissions(&app, fs::Permissions::from_mode(0o700)).unwrap();
     let pivm = home.join("pivm");
     fs::write(&pivm, "not an executable").unwrap();
+    let agent = tempfile::tempdir().unwrap();
+    let agent_root = agent.path().canonicalize().unwrap();
     let guest_root = workspace.clone();
     let cli = app.clone();
-    let launcher = InteractiveLauncher::new(
+    let launcher = InteractiveLauncher::with_desktop(
         Config {
             home: home.clone(),
             database: db,
@@ -54,14 +88,20 @@ esac
             ensure!(cwd.ends_with("accepted"), "simulated mount refusal");
             Ok(GuestScope {
                 workspace: guest_root.clone(),
-                mount_covers: vec![guest_root.clone()],
-                session_root: guest_root.join("sessions"),
+                mount_covers: vec![guest_root.clone(), agent_root.clone()],
+                session_root: agent_root.join("sessions"),
+                guest_workspace: guest_root.clone(),
+                guest_session_root: agent_root.join("sessions"),
+                guest_mounts: vec![guest_root.clone(), agent_root.clone()],
+                excluded_handoff_mount: PathBuf::from("/synthetic-handoffs"),
                 git_common: None,
                 limactl: cli.clone(),
                 lima_home: guest_root.clone(),
                 instance: "synthetic".into(),
             })
         },
+        None,
+        |config| Desktop::new(&config.desktop_app, &config.core),
     )
     .unwrap();
     let definitions: Vec<_> = ["accepted", "rejected"]

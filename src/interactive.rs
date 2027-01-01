@@ -17,6 +17,30 @@ pub mod runner;
 #[cfg(target_os = "macos")]
 pub mod wrapper;
 
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug)]
+enum ObservationLoss {
+    Identity,
+    StartupTimeout,
+    HandoffTimeout,
+    AttachmentTimeout,
+}
+
+#[cfg(target_os = "macos")]
+impl std::fmt::Display for ObservationLoss {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(match self {
+            Self::Identity => "original terminal or process identity lost",
+            Self::StartupTimeout => "interactive startup timed out",
+            Self::HandoffTimeout => "interactive worktree handoff timed out",
+            Self::AttachmentTimeout => "Pi runtime attachment timed out",
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl std::error::Error for ObservationLoss {}
+
 use crate::definition::Definition;
 #[cfg(any(target_os = "macos", test))]
 use crate::{

@@ -188,7 +188,6 @@ impl Status {
         matches!(
             (self, next),
             (Starting | Waiting, Working)
-                | (Waiting, Starting)
                 | (Starting | Working, Waiting)
                 | (Starting | Working | Waiting, Stopping)
                 | (Starting | Working | Waiting | Stopping, Failed)
@@ -634,9 +633,14 @@ impl Store {
     /// to an unresolved execution; it cannot change the finished outcome.
     pub fn record(&mut self, id: i64, evidence: Evidence<'_>) -> Result<()> {
         let tx = self.0.transaction_with_behavior(Immediate)?;
-        Self::stage_record(&tx, id, evidence)?;
+        Self::stage_record(&tx, id, evidence, false)?;
         tx.commit()?;
         Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn bound_monitor_contention(&self) -> Result<()> {
+        Ok(self.0.busy_timeout(Duration::from_millis(250))?)
     }
 
     /// Host adapter evidence, with sequence allocated in the same transaction.
@@ -664,12 +668,18 @@ impl Store {
                 kind,
                 detail,
             },
+            false,
         )?;
         tx.commit()?;
         Ok(())
     }
 
-    fn stage_record(tx: &Transaction<'_>, id: i64, evidence: Evidence<'_>) -> Result<()> {
+    fn stage_record(
+        tx: &Transaction<'_>,
+        id: i64,
+        evidence: Evidence<'_>,
+        startup_trust_resumed: bool,
+    ) -> Result<()> {
         let Evidence {
             sequence,
             turn,
@@ -706,7 +716,11 @@ impl Store {
             }
             _ if !status.active() && !unresolved => return Err(Error::InvalidTransition),
             EventKind::Transition { to, unresolved } => {
-                if !status.permits(to)
+                let resumed_startup = startup_trust_resumed
+                    && status == Status::Waiting
+                    && to == Status::Starting
+                    && intent;
+                if !(status.permits(to) || resumed_startup)
                     || (unresolved && (to != Status::Failed || !intent))
                     || (status == Status::Stopping && to == Status::Failed && !unresolved)
                     || (!intent && matches!(to, Status::Working | Status::Waiting))

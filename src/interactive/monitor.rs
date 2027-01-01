@@ -21,6 +21,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::{
+    ObservationLoss,
     desktop::{Desktop, Terminal},
     runner::{GuestScope, clean_absolute, now},
     wrapper::WrapperProcess,
@@ -30,7 +31,9 @@ use crate::store::{
     outcomes::{Applied, Channel, Observation, Signal},
 };
 
-const HANDOFF_LIMIT: Duration = Duration::from_secs(45);
+const HANDOFF_LIMIT: Duration = Duration::from_secs(60);
+const ACTIVE_CORE_POLL: Duration = Duration::from_millis(750);
+const WAITING_CORE_POLL: Duration = Duration::from_secs(3);
 
 pub(super) struct Monitor {
     id: i64,
@@ -58,15 +61,15 @@ pub(super) struct HostTerminal {
 
 impl HostTerminal {
     fn live(&self) -> Result<Terminal> {
-        let core = self.desktop.terminal(&self.terminal.address)?;
-        ensure!(
-            core.pid == self.terminal.pid
-                && core.created_ms == self.terminal.created_ms
-                && core.state == "live"
-                && !core.keep
-                && self.wrapper.is_original(),
-            "original terminal is no longer observable"
-        );
+        self.wrapper.verify_original()?;
+        let core = self.desktop.observe_terminal(&self.terminal.address)?;
+        if core.pid != self.terminal.pid
+            || core.created_ms != self.terminal.created_ms
+            || core.state != "live"
+            || core.keep
+        {
+            return Err(ObservationLoss::Identity.into());
+        }
         Ok(core)
     }
 }
@@ -115,6 +118,7 @@ impl Monitor {
         id: i64,
         channel: Channel,
         original_repo: Option<(u64, u64)>,
+        guest: &GuestScope,
     ) -> Result<Self> {
         let loader = channel.extension();
         let root = loader
@@ -126,7 +130,7 @@ impl Monitor {
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(&root)?;
-        let path = serde_json::to_string(&loader)?;
+        let path = serde_json::to_string(&guest.guest_loader(&loader)?)?;
         fs::write(
             root.join("observe.ts"),
             format!(
@@ -169,60 +173,86 @@ impl Monitor {
         cwd: PathBuf,
         stopped: Arc<AtomicBool>,
     ) {
-        let result: Result<()> = (|| {
+        let result: Result<bool> = (|| {
+            store.bound_monitor_contention()?;
             let mut next_core = Instant::now();
             loop {
-                let row = store
-                    .execution(self.id)?
+                let row = retry_db(|| Ok(store.execution(self.id)?))?
                     .context("assignment disappeared")?;
                 if matches!(
                     row.status,
                     Status::Succeeded | Status::Failed | Status::Cancelled
                 ) {
-                    return Ok(());
+                    return Ok(true);
                 }
-                ensure!(
-                    !stopped.load(Ordering::Acquire) && host.wrapper.is_original(),
-                    "original launcher is no longer observable"
-                );
-                if Instant::now() >= next_core {
-                    let core = host.live()?;
+                // Internal shutdown is not evidence that the guest or tab was lost.
+                if stopped.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+                if retry_db(|| store.outcome_startup_deadline(self.id))?
+                    .is_some_and(|deadline| now() >= deadline)
+                {
+                    return Err(ObservationLoss::StartupTimeout.into());
+                }
+                if self.handoff_paused.is_none()
+                    && self
+                        .handoff_deadline
+                        .is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    return Err(ObservationLoss::HandoffTimeout.into());
+                }
+                let frame = self.next_frame()?;
+                // A buffered settle cannot prove it preceded terminal loss.
+                // Verify liveness *after* observing it, not from an earlier poll.
+                let fresh = frame.as_ref().is_some_and(|frame| {
+                    requires_fresh_proof(&frame.kind, self.move_target.is_some())
+                });
+                if fresh || Instant::now() >= next_core {
+                    let core = retry_observation(|| host.live())?;
                     self.poll_trust(&mut store, &core)?;
-                    next_core = Instant::now() + Duration::from_millis(750);
+                    let cadence = if row.status == Status::Waiting && self.move_target.is_none() {
+                        WAITING_CORE_POLL
+                    } else {
+                        ACTIVE_CORE_POLL
+                    };
+                    next_core = Instant::now() + cadence;
                 }
-                ensure!(
-                    store
-                        .outcome_startup_deadline(self.id)?
-                        .is_none_or(|deadline| now() < deadline),
-                    "starting assignment timed out"
-                );
-                ensure!(
-                    self.handoff_paused.is_some()
-                        || self
-                            .handoff_deadline
-                            .is_none_or(|deadline| Instant::now() < deadline),
-                    "worktree handoff timed out"
-                );
-                if let Some(frame) = self.next_frame()? {
-                    if frame.kind == "attach"
-                        || frame.kind == "settled" && self.move_target.is_none()
-                    {
-                        host.live()?;
-                    }
+                if stopped.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+                if let Some(frame) = frame {
                     self.observe(&mut store, &guest, &cwd, frame)?;
                 } else {
-                    thread::sleep(Duration::from_millis(40));
+                    thread::sleep(
+                        if row.status == Status::Waiting && self.move_target.is_none() {
+                            Duration::from_millis(400)
+                        } else {
+                            Duration::from_millis(80)
+                        },
+                    );
                 }
             }
         })();
-        if result.is_err() && self.signal(&mut store, Signal::Lost).is_err() {
-            // No replay or exclusion clear even if the outcome transaction fails.
-            eprintln!(
-                "Interactive assignment {}: lifecycle evidence could not be persisted",
-                self.id
-            );
+        match result {
+            Ok(true) => {
+                let _ = self.mark("finished");
+            }
+            Ok(false) => {}
+            Err(error) => {
+                if let Some(signal) = loss_signal(&error)
+                    && self.signal(&mut store, signal).is_ok()
+                {
+                    let _ = self.mark("finished");
+                    return;
+                }
+                // Internal or exhausted transient error: leave the durable state
+                // and arm intact for #11 instead of manufacturing an exit.
+                eprintln!(
+                    "Interactive assignment {}: monitor stopped; reconcile existing assignment",
+                    self.id
+                );
+            }
         }
-        let _ = self.mark("finished");
     }
 
     fn poll_trust(&mut self, store: &mut Store, terminal: &Terminal) -> Result<()> {
@@ -308,8 +338,7 @@ impl Monitor {
             "question" => self.signal(store, Signal::Question)?,
             "resume" | "human-input" => {
                 if !self.trust
-                    && store
-                        .execution(self.id)?
+                    && retry_db(|| Ok(store.execution(self.id)?))?
                         .is_some_and(|row| row.status == Status::Waiting)
                 {
                     self.signal(store, Signal::Resume)?;
@@ -321,7 +350,7 @@ impl Monitor {
                     "overlapping runtime moves"
                 );
                 let target = frame.target.context("move did not identify a target")?;
-                guest.verify_target(&target, self.original_repo)?;
+                guest.verify_target(&guest.host_cwd(&target)?, self.original_repo)?;
                 ensure!(target != runtime.cwd, "move target did not change cwd");
                 self.move_target = Some(target);
                 self.handoff_deadline = Some(Instant::now() + HANDOFF_LIMIT);
@@ -334,11 +363,12 @@ impl Monitor {
             }
             "settled" => {
                 ensure!(frame.moving != Some(true), "unmatched move settlement");
-                ensure!(
-                    guest.guest_process(runtime.pid, &runtime.cwd, &self.extension())?
-                        == runtime.process,
-                    "guest identity lost at settle"
-                );
+                let loader = guest.guest_loader(&self.extension())?;
+                if retry_observation(|| guest.guest_process(runtime.pid, &runtime.cwd, &loader))?
+                    != runtime.process
+                {
+                    return Err(ObservationLoss::Identity.into());
+                }
                 self.signal(
                     store,
                     Signal::Settled {
@@ -346,6 +376,7 @@ impl Monitor {
                     },
                 )?;
             }
+            "missed-attachment" => return Err(ObservationLoss::AttachmentTimeout.into()),
             _ => anyhow::bail!("missing or unsupported runtime lifecycle evidence"),
         }
         Ok(())
@@ -358,15 +389,15 @@ impl Monitor {
         launch_cwd: &Path,
         frame: Frame,
     ) -> Result<()> {
+        let host_file = guest.host_session(&frame.file)?;
+        let host_cwd = guest.host_cwd(&frame.cwd)?;
         ensure!(
-            clean_absolute(&frame.file)
-                && frame.file.starts_with(&guest.session_root)
-                && frame.file.extension().is_some_and(|ext| ext == "jsonl"),
+            clean_absolute(&host_file) && host_file.extension().is_some_and(|ext| ext == "jsonl"),
             "session file outside known guest scope"
         );
         // Pi may not create the file until its first model reply. Existing
         // ancestors and files must not resolve through a symlink.
-        let mut existing = frame.file.as_path();
+        let mut existing = host_file.as_path();
         loop {
             match fs::symlink_metadata(existing) {
                 Ok(metadata) => {
@@ -395,22 +426,24 @@ impl Monitor {
                         .is_some_and(|target| frame.rebuilds(old, target)),
                 "runtime replacement is not the tracked handoff"
             );
-            guest.verify_target(&frame.cwd, self.original_repo)?;
+            guest.verify_target(&host_cwd, self.original_repo)?;
         } else {
             ensure!(
                 frame.reason.as_deref() == Some("startup")
-                    && frame.cwd == launch_cwd
+                    && host_cwd == launch_cwd
                     && frame.previous.is_none(),
                 "unexpected initial runtime"
             );
         }
-        let process = guest.guest_process(frame.pid, &frame.cwd, &self.extension())?;
-        ensure!(
-            self.runtime
-                .as_ref()
-                .is_none_or(|old| old.process == process),
-            "guest process changed across the move"
-        );
+        let loader = guest.guest_loader(&self.extension())?;
+        let process = retry_observation(|| guest.guest_process(frame.pid, &frame.cwd, &loader))?;
+        if self
+            .runtime
+            .as_ref()
+            .is_some_and(|old| old.process != process)
+        {
+            return Err(ObservationLoss::Identity.into());
+        }
         self.end_trust(store)?;
         let moved = self.runtime.is_some();
         if moved {
@@ -419,24 +452,26 @@ impl Monitor {
         } else {
             // Store identity is not yet attached to #8 until its ready record
             // exists (the observer's session hook runs first).
-            store.record_next(
+            retry_db(|| {
+                Ok(store.record_next(
+                    self.id,
+                    now(),
+                    EventKind::Observation("verified guest process"),
+                    &format!("initial guest process {} identity {process}", frame.pid),
+                )?)
+            })?;
+        }
+        let file_ref = host_file
+            .to_str()
+            .context("invalid session path encoding")?;
+        retry_db(|| {
+            Ok(store.record_next(
                 self.id,
                 now(),
-                EventKind::Observation("verified guest process"),
-                &format!("initial guest process {} identity {process}", frame.pid),
-            )?;
-        }
-        store.record_next(
-            self.id,
-            now(),
-            EventKind::Session(
-                frame
-                    .file
-                    .to_str()
-                    .context("invalid session path encoding")?,
-            ),
-            "current scoped Pi session file",
-        )?;
+                EventKind::Session(file_ref),
+                "current scoped Pi session file",
+            )?)
+        })?;
         self.runtime = Some(Runtime {
             session: frame.session,
             cwd: frame.cwd,
@@ -460,16 +495,18 @@ impl Monitor {
             .as_ref()
             .filter(|_| self.outcome_bound || matches!(signal, Signal::Attached))
             .map(|runtime| runtime.session.as_str());
-        let applied = store.record_outcome(
-            self.id,
-            &self.channel,
-            Observation {
-                sequence: self.next_signal,
-                at,
-                session,
-                signal,
-            },
-        )?;
+        let applied = retry_db(|| {
+            store.record_outcome(
+                self.id,
+                &self.channel,
+                Observation {
+                    sequence: self.next_signal,
+                    at,
+                    session,
+                    signal,
+                },
+            )
+        })?;
         ensure!(
             matches!(applied, Applied::Recorded | Applied::Disarmed),
             "outcome evidence was not accepted"
@@ -531,9 +568,105 @@ impl Monitor {
     }
 }
 
+fn requires_fresh_proof(kind: &str, moving: bool) -> bool {
+    kind == "attach" || kind == "settled" && !moving
+}
+
+fn loss_signal(error: &anyhow::Error) -> Option<Signal> {
+    Some(match error.downcast_ref::<ObservationLoss>()? {
+        ObservationLoss::Identity => Signal::Lost,
+        ObservationLoss::StartupTimeout => Signal::StartupTimeout,
+        ObservationLoss::HandoffTimeout => Signal::HandoffTimeout,
+        ObservationLoss::AttachmentTimeout => Signal::AttachmentTimeout,
+    })
+}
+
+/// Two attempts, with no deadline extension or retry for a proven identity loss.
+pub(super) fn retry_observation<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
+    match f() {
+        Err(error) if error.downcast_ref::<ObservationLoss>().is_none() => {
+            thread::sleep(Duration::from_millis(100));
+            f()
+        }
+        result => result,
+    }
+}
+
+fn retry_db<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
+    for _ in 0..2 {
+        match f() {
+            Err(error) if error.chain().any(|cause| matches!(cause.downcast_ref::<rusqlite::Error>(), Some(rusqlite::Error::SqliteFailure(code, _)) if matches!(code.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))) => thread::sleep(Duration::from_millis(50)),
+            result => return result,
+        }
+    }
+    f()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transient_commands_retry_but_do_not_invent_loss_when_exhausted() {
+        let mut calls = 0;
+        let value = retry_observation(|| {
+            calls += 1;
+            if calls == 1 {
+                anyhow::bail!("synthetic command timeout");
+            }
+            Ok(12)
+        })
+        .unwrap();
+        assert_eq!((calls, value), (2, 12));
+        calls = 0;
+        let error = retry_observation::<()>(|| {
+            calls += 1;
+            Err(ObservationLoss::Identity.into())
+        })
+        .unwrap_err();
+        assert_eq!(calls, 1);
+        assert!(matches!(loss_signal(&error), Some(Signal::Lost)));
+        calls = 0;
+        let error = retry_observation::<()>(|| {
+            calls += 1;
+            anyhow::bail!("indeterminate terminal query")
+        })
+        .unwrap_err();
+        assert_eq!(calls, 2);
+        assert!(loss_signal(&error).is_none());
+    }
+
+    #[test]
+    fn busy_sqlite_writes_retry_but_internal_sql_errors_do_not() {
+        let mut calls = 0;
+        retry_db(|| {
+            calls += 1;
+            if calls < 3 {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                    None,
+                )
+                .into());
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, 3);
+        let error = retry_db::<()>(|| {
+            calls += 1;
+            Err(rusqlite::Error::InvalidQuery.into())
+        })
+        .unwrap_err();
+        assert_eq!(calls, 4);
+        assert!(loss_signal(&error).is_none());
+    }
+
+    #[test]
+    fn final_settle_always_needs_liveness_after_seeing_the_frame() {
+        assert!(requires_fresh_proof("settled", false));
+        assert!(!requires_fresh_proof("settled", true));
+        assert!(requires_fresh_proof("attach", true));
+    }
 
     #[test]
     fn rebuild_requires_same_pid_session_and_both_file_links_to_the_expected_target() {

@@ -47,6 +47,7 @@ pub(super) struct Recipe {
     pub(super) extensions: Vec<PathBuf>,
     pub(super) disable_resources: bool,
     pub(super) fixture: bool,
+    pub(super) fixture_home: Option<PathBuf>,
 }
 
 impl Recipe {
@@ -57,6 +58,19 @@ impl Recipe {
         );
         if self.fixture {
             self.validate_fixture()?;
+            let home = self
+                .fixture_home
+                .as_ref()
+                .context("missing verified fixture home")?;
+            ensure!(
+                home.is_dir() && home.canonicalize().ok().as_ref() == Some(home),
+                "fixture home is not canonical"
+            );
+        } else {
+            ensure!(
+                self.fixture_home.is_none(),
+                "unexpected production home override"
+            );
         }
         ensure!(
             self.pivm.file_name().is_some_and(|name| name == "pivm")
@@ -132,6 +146,10 @@ impl Rendezvous {
                 extensions: fixture.extensions,
                 disable_resources: fixture.disable_resources,
                 fixture: true,
+                fixture_home: Some(
+                    PathBuf::from(env::var_os("HOME").context("missing fixture home")?)
+                        .canonicalize()?,
+                ),
             },
         )
     }
@@ -149,9 +167,9 @@ impl Rendezvous {
             "verified guest mount coverage is missing"
         );
         for mount in mounts {
-            let mount = mount.canonicalize()?;
+            super::runner::check_planned_path(mount)?;
             ensure!(
-                !dir.starts_with(&mount) && !mount.starts_with(&dir),
+                !dir.starts_with(mount) && !mount.starts_with(&dir),
                 "host rendezvous would be in a guest mount"
             );
         }
@@ -349,6 +367,19 @@ pub fn run(reference: &str) -> Result<()> {
     let recipe = &grant.recipe;
     let mut command = Command::new(&recipe.pivm);
     command.current_dir(&recipe.cwd).args(recipe.options());
+    if let Some(home) = &recipe.fixture_home {
+        // Match the offline mountRoot/vmName proof, not Git or HOME overrides
+        // that may have been injected by the Core login shell.
+        for (key, _) in env::vars_os() {
+            if key.as_encoded_bytes().starts_with(b"GIT_") {
+                command.env_remove(key);
+            }
+        }
+        command
+            .env("HOME", home)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+    }
     // Keep host/guest integration scoped to the observer and disallow native
     // resume metadata even though keep was disabled before releasing the prompt.
     command
@@ -406,8 +437,8 @@ pub struct WrapperProcess {
 }
 
 impl WrapperProcess {
-    pub(crate) fn is_original(&self) -> bool {
-        process_started(self.pid).is_ok_and(|started| started == self.started)
+    pub(crate) fn verify_original(&self) -> Result<()> {
+        verify_process(self.pid, self.started)
     }
 }
 
@@ -495,7 +526,25 @@ struct Process {
 }
 
 pub(super) fn process_started(pid: i32) -> Result<(u64, u64)> {
-    Ok(process(pid)?.started)
+    match process(pid) {
+        Ok(process) => Ok(process.started),
+        Err(error) => {
+            // SAFETY: signal 0 does not signal or otherwise mutate the exact PID.
+            if unsafe { libc::kill(pid, 0) } < 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                return Err(super::ObservationLoss::Identity.into());
+            }
+            Err(error)
+        }
+    }
+}
+
+pub(super) fn verify_process(pid: i32, started: (u64, u64)) -> Result<()> {
+    if process_started(pid)? != started {
+        return Err(super::ObservationLoss::Identity.into());
+    }
+    Ok(())
 }
 
 fn process(pid: i32) -> Result<Process> {
@@ -588,6 +637,7 @@ mod tests {
             extensions: vec![],
             disable_resources: false,
             fixture: false,
+            fixture_home: None,
         };
         let mut pending = PendingLaunch {
             execution: 1,
@@ -621,6 +671,7 @@ mod tests {
             extensions: vec![],
             disable_resources: true,
             fixture: false,
+            fixture_home: None,
         };
         assert_eq!(recipe.options(), ["--no-handoffs", "--enable", "none"]);
         recipe.disable_resources = false;

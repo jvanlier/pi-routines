@@ -17,7 +17,27 @@ Herdr Desktop 0.1.21, Core 0.1.23, PiVM supervisor `fac8aa9ed1c1`, guest Pi 1.12
 
 An earlier controller start rejected an inherited `PI_ENABLE` before allocation without inspecting its value. A separate first pair redeemed their grants, but no observer or Pi session appeared. A no-prompt diagnostic reproduced a probe-extension load error. Those grants stayed spent; the tabs were closed without resubmitting. A fresh unused fixture with different assignment markers exercised the corrected observer as reported above. Only the known test tabs and anchor were closed; both exact disposable VMs were confirmed stopped. Synthetic files and private ledgers were retained locally.
 
-## Reproduction boundary
+## Scheduler-path fixture: offline verified, live not run
+
+`scheduler_desktop_probe` uses the real `InteractiveLauncher`, scheduler manual events, one private temporary SQLite database, and two synthetic assignments in a unique local workspace. The check mode starts neither Desktop nor PiVM. It validates `prepare.sh` marker/worktree metadata, the installed move-tool fingerprint, PiVM supervisor/base compatibility, and absence of state for the one derived VM identity. The pinned PiVM mount planner must return exactly the disposable root, VM agent and config directories, and the shared login directory, with no handoff mount. It also supplies the explicit guest mountpoints, session subtree and Lima home. Host mount covers and the database are separately checked for overlap. In a future authorized run, the observer will verify the exact guest mountpoints and exclusion of `.handoffs` over a non-starting connection to that one instance; this runtime check was not exercised here.
+
+Offline preparation and verification from the repository root (use the installed pinned Rust toolchain):
+
+```sh
+cargo build --locked --example scheduler_desktop_probe
+fixture=$(sh experiments/desktop/prepare.sh)
+for branch in move-a move-b; do
+  env -i PATH=/usr/bin:/bin HOME="$fixture/git-home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+    /usr/bin/git -C "$fixture/main" -c core.hooksPath=/dev/null worktree add -b "$branch" "$fixture/$branch"
+done
+target/debug/examples/scheduler_desktop_probe --check-verified-disposable "$fixture" \
+  "$(command -v node)" "$(command -v herdr-app)" "$(command -v hc)" \
+  "$(command -v pivm)" "$(command -v limactl)"
+```
+
+Only after separate authorization to run this **exact** trial on the already-running logged-in Desktop, replace `--check-verified-disposable` with `--run-verified-disposable` and prefix that same command with `env -u PI_ENABLE`. The authorization must cover the two synthetic prompts (including inference and residual SSH/guest argv exposure), invocation-only `--approve`, `--no-handoffs`, the standard shared login mount and normal PiVM maintenance. The fixture driver cannot start or restart Desktop. It prints only scoped assignment status and the exact fixture terminal if it needs the single `Blue` answer. Do not approve a live trust popup, restart Core/Desktop, or use `hc send` to deliver or repeat either assignment. Verify finalization/disarm and close only the returned disposable test tabs, then stop only the proven fixture VM. Never rerun a used or ambiguous fixture. This recipe pre-creates the targets offline; it does not claim verification of Pi creating them, long prompts or skill invocation.
+
+## Earlier fixture reproduction boundary
 
 `cargo build --locked --example desktop_probe` builds the opt-in driver; it does not run anything. The driver requires a fresh [prepared Desktop fixture](desktop.md#prepare-no-rust-or-app-required), two disposable Worktrunk targets (`move-a` and `move-b`), a private host ledger outside every guest mount, absolute local Herdr/Core/PiVM executables, the installed move extension and the verified disposable VM's expected session directory. The dedicated space name is derived from the fixture suffix (see the example's usage). Before running, verify the installed version, mount scope, exact unused VM identity, matching base and fixture worktree paths, and obtain owner authorization for the exact setup and inference. Do not copy prompts or logs into the repository. Never rerun with an existing ledger or reuse a reference. If startup evidence is missing, close only known synthetic tabs and investigate without replaying the assignment.
 

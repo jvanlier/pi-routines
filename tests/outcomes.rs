@@ -212,6 +212,23 @@ fn observed_trust_suspends_startup_budget_without_implying_approval_or_work() {
         Applied::Recorded
     );
     assert_eq!(a.execution().status, Status::Waiting);
+    assert!(
+        a.store
+            .record(
+                a.id,
+                Evidence {
+                    sequence: 2,
+                    turn: None,
+                    at: 101,
+                    kind: EventKind::Transition {
+                        to: Status::Starting,
+                        unresolved: false
+                    },
+                    detail: "not observed by trust receiver"
+                }
+            )
+            .is_err()
+    );
     assert_eq!(a.store.outcome_startup_deadline(a.id).unwrap(), None);
     a.reopen();
     assert_eq!(a.store.outcome_startup_deadline(a.id).unwrap(), None);
@@ -237,7 +254,18 @@ fn observed_trust_suspends_startup_budget_without_implying_approval_or_work() {
     let mut headless = Assignment::new(false);
     assert!(status_event(&mut headless, 1, 5, Signal::TrustWait).is_err());
     let mut expired = Assignment::new(true);
+    assert!(status_event(&mut expired, 1, 600, Signal::StartupTimeout).is_err());
     assert!(status_event(&mut expired, 1, 601, Signal::TrustWait).is_err());
+    assert_eq!(
+        status_event(&mut expired, 1, 601, Signal::StartupTimeout).unwrap(),
+        Applied::Recorded
+    );
+    assert_eq!(expired.execution().status, Status::Failed);
+    assert!(expired.execution().unresolved);
+    assert_eq!(
+        expired.store.events(expired.id).unwrap()[0].detail,
+        "interactive startup timed out"
+    );
 }
 
 #[test]

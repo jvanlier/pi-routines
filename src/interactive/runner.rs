@@ -16,9 +16,9 @@ use std::{
 use anyhow::{Context, Result, ensure};
 
 use super::{
-    PendingLaunch,
-    desktop::{Desktop, bounded_command},
-    monitor::{HostTerminal, Monitor},
+    ObservationLoss, PendingLaunch,
+    desktop::{Desktop, OBSERVATION_TIMEOUT, bounded_command_for},
+    monitor::{HostTerminal, Monitor, retry_observation},
     preflight,
     wrapper::{Recipe, Rendezvous},
 };
@@ -34,7 +34,12 @@ use crate::{
 pub struct GuestScope {
     pub workspace: PathBuf,
     pub mount_covers: Vec<PathBuf>,
+    /// Host session mount subtree and the corresponding guest prefixes.
     pub session_root: PathBuf,
+    pub guest_workspace: PathBuf,
+    pub guest_session_root: PathBuf,
+    pub guest_mounts: Vec<PathBuf>,
+    pub excluded_handoff_mount: PathBuf,
     pub git_common: Option<PathBuf>,
     pub limactl: PathBuf,
     pub lima_home: PathBuf,
@@ -84,6 +89,30 @@ impl InteractiveLauncher {
         config: Config,
         scope: impl Fn(&Path) -> Result<GuestScope> + Send + 'static,
     ) -> Result<Self> {
+        Self::with_desktop(config, scope, None, |config| {
+            Desktop::ready(&config.desktop_app, &config.core, &config.desktop_bundle)
+        })
+    }
+
+    /// Opt-in only for an operator-verified disposable `prepare.sh` fixture.
+    /// The wrapper independently requires the synthetic marker before using approval.
+    pub fn fixture(
+        config: Config,
+        scope: impl Fn(&Path) -> Result<GuestScope> + Send + 'static,
+        installed_move: PathBuf,
+    ) -> Result<Self> {
+        let installed_move = installed_move.canonicalize()?;
+        Self::with_desktop(config, scope, Some(installed_move), |config| {
+            Desktop::ready_existing(&config.desktop_app, &config.core, &config.desktop_bundle)
+        })
+    }
+
+    fn with_desktop(
+        config: Config,
+        scope: impl Fn(&Path) -> Result<GuestScope> + Send + 'static,
+        fixture_move: Option<PathBuf>,
+        open_desktop: impl Fn(&Config) -> Result<Desktop> + Send + 'static,
+    ) -> Result<Self> {
         let database = config.database.canonicalize()?;
         let parent = database
             .parent()
@@ -100,11 +129,14 @@ impl InteractiveLauncher {
         let stopped = Arc::new(AtomicBool::new(false));
         let stop_worker = stopped.clone();
         let home = config.home.clone();
+        let fixture_home = fixture_move
+            .as_ref()
+            .map(|_| config.home.canonicalize())
+            .transpose()?;
         thread::Builder::new()
             .name("desktop-launch".into())
             .spawn(move || {
                 // Exactly one coordinator serializes local space selection and create.
-                let mut desktop = None;
                 while let Ok(job) = receiver.recv() {
                     let id = job.pending.execution;
                     let mut creating = false;
@@ -121,41 +153,34 @@ impl InteractiveLauncher {
                                     == Some(job.pending.digest.as_str()),
                             "missing fresh launch intent"
                         );
-                        ensure!(
-                            now() < row.claimed_at.saturating_add(600),
-                            "startup budget expired before allocation"
-                        );
+                        check_startup_budget(row.claimed_at)?;
                         let mut guest = scope(&job.cwd)?;
                         guest.validate(&job.cwd, &database)?;
-                        if desktop.is_none() {
-                            desktop = Some(Desktop::ready(
-                                &config.desktop_app,
-                                &config.core,
-                                &config.desktop_bundle,
-                            )?);
-                        }
+                        // Refresh only before each new create. The monitor pins
+                        // this generation; it never adopts a replacement Core.
+                        let mut desktop = open_desktop(&config)?;
+                        let monitor_store = Store::open(&database)?;
                         let channel = store.arm_outcomes(row.id, &guest.workspace)?;
                         armed_mount = Some(guest.workspace.clone());
                         let mut monitor =
-                            Monitor::prepare(row.id, channel, guest.repo_identity()?)?;
+                            Monitor::prepare(row.id, channel, guest.repo_identity()?, &guest)?;
+                        let mut extensions = vec![guest.guest_loader(&monitor.extension())?];
+                        extensions.extend(fixture_move.iter().cloned());
                         let rendezvous = Rendezvous::bind(
                             &job.pending,
                             &guest.mount_covers,
                             Recipe {
                                 cwd: job.cwd.clone(),
                                 pivm: pivm.clone(),
-                                extensions: vec![monitor.extension()],
+                                extensions,
                                 disable_resources: job.disable_resources,
-                                fixture: false,
+                                fixture: fixture_move.is_some(),
+                                fixture_home: fixture_home.clone(),
                             },
                         )?;
                         let argv = rendezvous.argv(&job.pending)?;
-                        let desktop = desktop.as_mut().expect("desktop was initialized");
                         ensure!(!stop_worker.load(Ordering::Acquire), "launcher stopped");
-                        ensure!(
-                            now() < row.claimed_at.saturating_add(600),
-                            "startup budget expired before allocation"
-                        );
+                        check_startup_budget(row.claimed_at)?;
                         let allocation = desktop.allocate_tracked(
                             &job.space,
                             &job.name,
@@ -181,7 +206,7 @@ impl InteractiveLauncher {
                         )?;
                         ensure!(!stop_worker.load(Ordering::Acquire), "launcher stopped");
                         let process =
-                            rendezvous.release(&job.pending, &mut store, desktop, &kept)?;
+                            rendezvous.release(&job.pending, &mut store, &desktop, &kept)?;
                         store.record_next(
                             row.id,
                             now(),
@@ -191,8 +216,6 @@ impl InteractiveLauncher {
                             )),
                             "original host PiVM launcher",
                         )?;
-                        let monitor_store = Store::open(&database)?;
-                        let desktop = desktop.clone();
                         let stopped = stop_worker.clone();
                         thread::Builder::new()
                             .name(format!("desktop-monitor-{}", row.id))
@@ -211,14 +234,11 @@ impl InteractiveLauncher {
                             })?;
                         Ok::<_, anyhow::Error>(())
                     })();
-                    if result.is_err() {
-                        fail(&mut store, id, creating);
+                    if let Err(error) = result {
+                        fail(&mut store, id, creating, &error);
                         if let Some(mount) = armed_mount {
                             let _ = store.reopen_outcomes(id, &mount);
                         }
-                        // A later independent assignment may observe a new Core.
-                        // Never repeat this assignment's allocation on a new Core.
-                        desktop = None;
                     }
                 }
             })?;
@@ -257,8 +277,20 @@ impl Launcher for InteractiveLauncher {
     }
 }
 
-fn fail(store: &mut Store, id: i64, creating: bool) {
-    let detail = if creating {
+fn check_startup_budget(claimed_at: i64) -> Result<()> {
+    if now() >= claimed_at.saturating_add(600) {
+        return Err(ObservationLoss::StartupTimeout.into());
+    }
+    Ok(())
+}
+
+fn fail(store: &mut Store, id: i64, creating: bool, error: &anyhow::Error) {
+    let detail = if matches!(
+        error.downcast_ref::<ObservationLoss>(),
+        Some(ObservationLoss::StartupTimeout)
+    ) {
+        "interactive startup timed out before allocation"
+    } else if creating {
         "Desktop allocation or grant uncertain"
     } else {
         "interactive preflight or readiness rejected launch"
@@ -302,7 +334,11 @@ impl GuestScope {
             "cwd does not match verified workspace"
         );
         ensure!(
-            clean_absolute(&self.session_root) && self.session_root != self.workspace,
+            clean_absolute(&self.session_root)
+                && self.session_root != self.workspace
+                && clean_absolute(&self.guest_workspace)
+                && clean_absolute(&self.guest_session_root)
+                && !self.guest_session_root.starts_with(&self.guest_workspace),
             "invalid guest session scope"
         );
         ensure!(
@@ -317,12 +353,12 @@ impl GuestScope {
         );
         self.limactl = self.limactl.canonicalize()?;
         self.lima_home = self.lima_home.canonicalize()?;
-        for mount in &mut self.mount_covers {
-            *mount = mount.canonicalize()?;
+        for mount in &self.mount_covers {
+            check_planned_path(mount)?;
             ensure!(
-                database.parent().is_some_and(
-                    |parent| !parent.starts_with(&*mount) && !mount.starts_with(parent)
-                ),
+                database
+                    .parent()
+                    .is_some_and(|parent| !parent.starts_with(mount) && !mount.starts_with(parent)),
                 "host state directory overlaps a guest mount"
             );
         }
@@ -336,6 +372,20 @@ impl GuestScope {
                     .any(|mount| self.session_root.starts_with(mount)),
             "missing workspace or session mount coverage"
         );
+        ensure!(
+            clean_absolute(&self.excluded_handoff_mount)
+                && self.guest_mounts.iter().all(|mount| clean_absolute(mount)
+                    && !mount.starts_with(&self.excluded_handoff_mount))
+                && self
+                    .guest_mounts
+                    .iter()
+                    .any(|mount| self.guest_workspace.starts_with(mount))
+                && self
+                    .guest_mounts
+                    .iter()
+                    .any(|mount| self.guest_session_root.starts_with(mount)),
+            "missing or unsafe mounted guest scope"
+        );
         if let Some(common) = &mut self.git_common {
             *common = common.canonicalize()?;
             ensure!(
@@ -344,6 +394,18 @@ impl GuestScope {
             );
         }
         Ok(())
+    }
+
+    pub(super) fn host_cwd(&self, guest: &Path) -> Result<PathBuf> {
+        scoped_path(guest, &self.guest_workspace, &self.workspace)
+    }
+
+    pub(super) fn host_session(&self, guest: &Path) -> Result<PathBuf> {
+        scoped_path(guest, &self.guest_session_root, &self.session_root)
+    }
+
+    pub(super) fn guest_loader(&self, host: &Path) -> Result<PathBuf> {
+        scoped_path(host, &self.workspace, &self.guest_workspace)
     }
 
     pub(super) fn repo_identity(&self) -> Result<Option<(u64, u64)>> {
@@ -396,12 +458,22 @@ impl GuestScope {
         );
         let pid = pid.to_string();
         let script = r#"
-            test "$(readlink "/proc/$1/cwd")" = "$2"
-            start=$(awk '{sub(/^.*\) /, ""); print $20}' "/proc/$1/stat")
+            pid=$1 cwd_expected=$2 loader=$3 excluded=$4
+            shift 4
+            for mount do findmnt -rn -M "$mount" >/dev/null; done
+            targets=$(findmnt -rn -o TARGET)
+            if printf '%s\n' "$targets" | awk -v excluded="$excluded" '$0 == excluded || index($0, excluded "/") == 1 { found = 1 } END { exit !found }'; then
+                exit 1
+            fi
+            test -r /proc/self/stat
+            if ! test -d "/proc/$pid"; then printf 'absent\n'; exit 0; fi
+            cwd=$(readlink "/proc/$pid/cwd")
+            if test "$cwd" != "$cwd_expected"; then printf 'mismatch\n'; exit 0; fi
+            start=$(awk '{sub(/^.*\) /, ""); print $20}' "/proc/$pid/stat")
             test -n "$start"
-            p=$1
+            p=$pid
             for hop in 1 2 3 4 5; do
-                if grep -Fzxq -- "$3" "/proc/$p/cmdline"; then
+                if grep -Fzxq -- "$loader" "/proc/$p/cmdline"; then
                     printf '%s:%s\n' "$(cat /proc/sys/kernel/random/boot_id)" "$start"
                     exit 0
                 fi
@@ -410,34 +482,42 @@ impl GuestScope {
             done
             exit 1
         "#;
-        let (status, bytes) = bounded_command(
-            Path::new("/usr/bin/env"),
-            &[
-                &lima_home,
-                self.limactl
-                    .to_str()
-                    .context("unsupported Lima executable")?,
-                "shell",
-                "--start=false",
-                "--tty=false",
-                "--workdir",
-                "/",
-                &self.instance,
-                "--",
-                "/bin/sh",
-                "-ec",
-                script,
-                "sh",
-                &pid,
-                cwd.to_str().context("unsupported guest cwd")?,
-                loader.to_str().context("unsupported observer path")?,
-            ],
-        )?;
+        let mut args = vec![
+            &lima_home,
+            self.limactl
+                .to_str()
+                .context("unsupported Lima executable")?,
+            "shell",
+            "--start=false",
+            "--tty=false",
+            "--workdir",
+            "/",
+            &self.instance,
+            "--",
+            "/bin/sh",
+            "-ec",
+            script,
+            "sh",
+            &pid,
+            cwd.to_str().context("unsupported guest cwd")?,
+            loader.to_str().context("unsupported observer path")?,
+            self.excluded_handoff_mount
+                .to_str()
+                .context("unsupported excluded guest path")?,
+        ];
+        for mount in &self.guest_mounts {
+            args.push(mount.to_str().context("unsupported guest mount path")?);
+        }
+        let (status, bytes) =
+            bounded_command_for(Path::new("/usr/bin/env"), &args, OBSERVATION_TIMEOUT)?;
         ensure!(
             status.success(),
             "exact guest process could not be verified"
         );
         let key = std::str::from_utf8(&bytes)?.trim();
+        if matches!(key, "absent" | "mismatch") {
+            return Err(ObservationLoss::Identity.into());
+        }
         ensure!(
             key.len() <= 80
                 && key
@@ -461,9 +541,45 @@ fn git(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
         cwd.to_str().context("unsupported git cwd")?,
     ];
     command.extend(args);
-    let (status, bytes) = bounded_command(Path::new("/usr/bin/env"), &command)?;
+    let (status, bytes) = retry_observation(|| {
+        bounded_command_for(Path::new("/usr/bin/env"), &command, OBSERVATION_TIMEOUT)
+    })?;
     ensure!(status.success(), "cannot verify worktree identity");
     Ok(bytes)
+}
+
+fn scoped_path(path: &Path, from: &Path, to: &Path) -> Result<PathBuf> {
+    ensure!(
+        clean_absolute(path),
+        "invalid path in verified mount mapping"
+    );
+    let relative = path
+        .strip_prefix(from)
+        .context("path outside verified mount mapping")?;
+    Ok(to.join(relative))
+}
+
+/// A disposable VM's per-instance mount dirs can be absent until first boot.
+/// Every existing ancestor must resolve to itself; never accept a symlink.
+pub fn check_planned_path(path: &Path) -> Result<()> {
+    ensure!(clean_absolute(path), "invalid planned host mount path");
+    let mut existing = path;
+    loop {
+        match fs::symlink_metadata(existing) {
+            Ok(metadata) => {
+                ensure!(
+                    !metadata.file_type().is_symlink()
+                        && existing.canonicalize()?.as_path() == existing,
+                    "host mount path is not canonical"
+                );
+                return Ok(());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                existing = existing.parent().context("missing mount ancestor")?
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 #[cfg(test)]

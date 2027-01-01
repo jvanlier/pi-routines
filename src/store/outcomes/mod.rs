@@ -42,6 +42,18 @@ pub enum Signal {
     },
     /// Missing lifecycle stream or unverifiable process; no confirmed exit.
     Lost,
+    StartupTimeout,
+    HandoffTimeout,
+    AttachmentTimeout,
+}
+
+impl Signal {
+    fn lost_evidence(self) -> bool {
+        matches!(
+            self,
+            Self::Lost | Self::StartupTimeout | Self::HandoffTimeout | Self::AttachmentTimeout
+        )
+    }
 }
 
 #[derive(Serialize)]
@@ -262,6 +274,25 @@ impl State {
                 return Ok(Decision::transition(status, "project trust dialog ended"));
             }
             Lost => return Ok(Decision::fail("lifecycle observation lost", true)),
+            StartupTimeout => {
+                ensure!(
+                    self.trust_since.is_none()
+                        && self
+                            .startup_deadline
+                            .is_some_and(|deadline| input.at >= deadline),
+                    "startup budget has not expired"
+                );
+                return Ok(Decision::fail("interactive startup timed out", true));
+            }
+            AttachmentTimeout => {
+                return Ok(Decision::fail("Pi runtime attachment timed out", true));
+            }
+            HandoffTimeout => {
+                return Ok(Decision::fail(
+                    "interactive worktree handoff timed out",
+                    true,
+                ));
+            }
             Exited { clean } => {
                 if current == Status::Stopping {
                     return Ok(Decision::transition(Status::Cancelled, "exit confirmed"));
@@ -415,7 +446,14 @@ impl State {
                 self.phase = Phase::Unknown;
                 Decision::note("handoff")
             }
-            Attached | Lost | Exited { .. } | TrustWait | TrustResume => unreachable!(),
+            Attached
+            | Lost
+            | StartupTimeout
+            | HandoffTimeout
+            | AttachmentTimeout
+            | Exited { .. }
+            | TrustWait
+            | TrustResume => unreachable!(),
         })
     }
 }
@@ -606,10 +644,12 @@ impl Store {
             "out-of-order outcome observation"
         );
         ensure!(
-            !state.handoff || matches!(input.signal, Signal::Lost | Signal::Exited { .. }),
+            !state.handoff
+                || input.signal.lost_evidence()
+                || matches!(input.signal, Signal::Exited { .. }),
             "retired outcome channel"
         );
-        state.advance(input.at, matches!(input.signal, Signal::Lost));
+        state.advance(input.at, input.signal.lost_evidence());
         let decision = state.observe(status, channel, &input)?;
         let sequence = tx.query_row(
             "SELECT COALESCE(MAX(sequence), 0) + 1 FROM events WHERE execution = ?1",
@@ -639,6 +679,7 @@ impl Store {
                 kind,
                 detail: decision.detail,
             },
+            matches!(input.signal, Signal::TrustResume),
         )?;
         tx.execute(
             "INSERT INTO outcome_inputs VALUES (?1, ?2, ?3)",

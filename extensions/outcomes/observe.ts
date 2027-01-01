@@ -1,6 +1,6 @@
 // Loaded explicitly on one scheduled invocation; the host prepends the exact #8 import.
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
-import { existsSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, writeFileSync, renameSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout } from 'node:timers/promises';
@@ -17,7 +17,7 @@ function report(ctx: ExtensionContext, kind: string, extra = {}) {
   const payload = JSON.stringify({
     sequence, kind, execution, pid: process.pid,
     session: ctx.sessionManager.getSessionId(), file: ctx.sessionManager.getSessionFile(),
-    cwd: ctx.cwd, ...extra,
+    cwd: realpathSync(ctx.cwd), ...extra,
   });
   if (Buffer.byteLength(payload) > 4096) return undefined;
   const temp = join(root, `writing-${sequence}`);
@@ -37,7 +37,9 @@ export default function (pi: ExtensionAPI) {
     const moving = event.reason === 'resume' && parent && parent === event.previousSessionFile;
     if (!initial && !moving) return;
     const marker = join(root, `${initial ? 'attached' : 'replacement'}-${sequence}`);
-    const deadline = Date.now() + 12_000;
+    // Host uses at most two short probes per identity check, plus bounded
+    // Git and database work. The frame gate must outlast those checks.
+    const deadline = Date.now() + 35_000;
     while (!stopped() && !existsSync(marker)) {
       if (Date.now() >= deadline) { report(ctx, 'missed-attachment'); return; }
       await setTimeout(20);
@@ -55,7 +57,10 @@ export default function (pi: ExtensionAPI) {
   pi.on('tool_execution_end', (event, ctx) => {
     if (event.toolName !== 'move_to_worktree' || event.isError) return;
     moving = true;
-    report(ctx, 'move-requested', { target: event.result?.details?.path });
+    // Installed Worktrunk tool returns the matched Git worktree as details.
+    // No target can be inferred from its tool text, name, or branch alone.
+    const target = event.result?.details?.path;
+    report(ctx, 'move-requested', { target: typeof target === 'string' && target.startsWith('/') ? realpathSync(target) : undefined });
   });
   pi.on('agent_settled', (event, ctx) => { report(ctx, 'settled', { clean: !event.aborted, moving }); });
   pi.on('ui_prompt_start', (_event, ctx) => { report(ctx, 'question'); });

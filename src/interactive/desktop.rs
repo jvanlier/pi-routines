@@ -13,9 +13,13 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::wrapper::{MODE, process_started, valid_reference};
+use super::{
+    ObservationLoss,
+    wrapper::{MODE, process_started, valid_reference, verify_process},
+};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
+pub(super) const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_REPLY: usize = 2 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -23,6 +27,7 @@ pub struct Desktop {
     app: PathBuf,
     core: PathBuf,
     generation: CoreGeneration,
+    guard_gui: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -77,25 +82,34 @@ impl Desktop {
             "expected absolute Desktop and Core executables"
         );
         let core = core.canonicalize()?;
-        let generation = CoreGeneration::observe(&core)?;
+        let generation = CoreGeneration::observe(&core, COMMAND_TIMEOUT)?;
         Ok(Self {
             app: app.canonicalize()?,
             core,
             generation,
+            guard_gui: false,
         })
     }
 
-    fn verify_generation(&self) -> Result<()> {
-        ensure!(
-            CoreGeneration::observe(&self.core)? == self.generation,
-            "Core generation changed"
-        );
+    fn verify_generation(&self, timeout: Duration) -> Result<()> {
+        verify_process(self.generation.pid, self.generation.started)?;
+        if CoreGeneration::observe(&self.core, timeout)? != self.generation {
+            return Err(ObservationLoss::Identity.into());
+        }
         Ok(())
     }
 
     /// Wait for command readiness. Launch the verified app bundle at most once,
     /// only when no Herdr process is observed, using a non-activating open.
     pub(super) fn ready(app: &Path, core: &Path, bundle: &Path) -> Result<Self> {
+        Self::ready_mode(app, core, bundle, true)
+    }
+
+    pub(super) fn ready_existing(app: &Path, core: &Path, bundle: &Path) -> Result<Self> {
+        Self::ready_mode(app, core, bundle, false)
+    }
+
+    fn ready_mode(app: &Path, core: &Path, bundle: &Path, allow_start: bool) -> Result<Self> {
         let bundle = bundle.canonicalize()?;
         let app = app.canonicalize()?;
         let core = core.canonicalize()?;
@@ -105,9 +119,16 @@ impl Desktop {
             "not the configured Herdr Desktop bundle"
         );
         await_ready(
-            || json_command(&app, &["ls"]).is_ok() && CoreGeneration::observe(&core).is_ok(),
+            || {
+                json_command(&app, &["ls"]).is_ok()
+                    && CoreGeneration::observe(&core, COMMAND_TIMEOUT).is_ok()
+            },
             herdr_running,
             || {
+                ensure!(allow_start, "fixture requires an already-running Desktop");
+                if herdr_running()? {
+                    return Ok(());
+                }
                 ensure!(
                     bounded_command(
                         Path::new("/usr/bin/open"),
@@ -126,7 +147,9 @@ impl Desktop {
             },
             Duration::from_secs(30),
         )?;
-        Self::new(&app, &core)
+        let mut desktop = Self::new(&app, &core)?;
+        desktop.guard_gui = true;
+        Ok(desktop)
     }
 
     /// Use one coordinator for all creates. A failed create has ambiguous side
@@ -157,7 +180,7 @@ impl Desktop {
             cwd.canonicalize().ok().as_deref() == Some(cwd) && cwd.is_dir(),
             "Desktop cwd is no longer the validated directory"
         );
-        self.verify_generation()?;
+        self.verify_generation(COMMAND_TIMEOUT)?;
         let listing = self.app_json(&["ls"])?;
         let spaces = listing
             .get("spaces")
@@ -192,9 +215,12 @@ impl Desktop {
                 None,
             ),
         };
-        self.verify_generation()?;
+        self.verify_generation(COMMAND_TIMEOUT)?;
+        if self.guard_gui {
+            ensure!(herdr_running()?, "Desktop is no longer running");
+        }
         creating();
-        let response = self.app_json(&["do", command, &request.to_string()])?;
+        let response = json_command(&self.app, &["do", command, &request.to_string()])?;
         let result: Allocation =
             serde_json::from_value(response).context("unsupported Desktop create reply")?;
         ensure!(
@@ -209,35 +235,50 @@ impl Desktop {
     }
 
     pub fn terminal(&self, id: &str) -> Result<Terminal> {
-        self.core_terminal(id, &["get", id, "--json"])
+        self.core_terminal(id, &["get", id, "--json"], COMMAND_TIMEOUT)
+    }
+
+    pub(super) fn observe_terminal(&self, id: &str) -> Result<Terminal> {
+        self.core_terminal(id, &["get", id, "--json"], OBSERVATION_TIMEOUT)
     }
 
     /// Disable native resume before prompt release. Verify the returned fact,
     /// not just command exit. Never change keep on an unverified terminal.
     pub fn disable_recovery(&self, id: &str) -> Result<Terminal> {
-        let result = self.core_terminal(id, &["keep", id, "--off", "--json"])?;
+        let result = self.core_terminal(id, &["keep", id, "--off", "--json"], COMMAND_TIMEOUT)?;
         ensure!(!result.keep, "Core keep is still enabled");
         Ok(result)
     }
 
-    fn core_terminal(&self, id: &str, args: &[&str]) -> Result<Terminal> {
+    fn core_terminal(&self, id: &str, args: &[&str], timeout: Duration) -> Result<Terminal> {
         ensure!(valid_id(id), "invalid Core terminal ID");
-        self.verify_generation()?;
-        let terminal: Terminal = serde_json::from_value(json_command(&self.core, args)?)
+        self.verify_generation(timeout)?;
+        let reply = json_command_for(&self.core, args, timeout)?;
+        self.verify_generation(timeout)?;
+        if reply.get("address").and_then(Value::as_str) == Some(id)
+            && reply.get("state").and_then(Value::as_str) == Some("finished")
+        {
+            return Err(ObservationLoss::Identity.into());
+        }
+        let terminal: Terminal = serde_json::from_value(reply)
             .map_err(|_| anyhow::anyhow!("unsupported Core terminal reply"))?;
-        ensure!(terminal.address == id, "Core returned a different terminal");
-        self.verify_generation()?;
+        if terminal.address != id {
+            return Err(ObservationLoss::Identity.into());
+        }
         Ok(terminal)
     }
 
     fn app_json(&self, args: &[&str]) -> Result<Value> {
+        if self.guard_gui {
+            ensure!(herdr_running()?, "Desktop is no longer running");
+        }
         json_command(&self.app, args)
     }
 }
 
 impl CoreGeneration {
-    fn observe(core: &Path) -> Result<Self> {
-        let status = json_command(core, &["server", "status", "--json"])?;
+    fn observe(core: &Path, timeout: Duration) -> Result<Self> {
+        let status = json_command_for(core, &["server", "status", "--json"], timeout)?;
         let id = status
             .pointer("/core/id")
             .and_then(Value::as_str)
@@ -259,19 +300,21 @@ impl CoreGeneration {
 
 fn await_ready(
     mut probe: impl FnMut() -> bool,
-    running: impl FnOnce() -> Result<bool>,
+    mut running: impl FnMut() -> Result<bool>,
     open: impl FnOnce() -> Result<()>,
     limit: Duration,
 ) -> Result<()> {
-    if probe() {
-        return Ok(());
-    }
-    if !running()? {
+    // Executing the GUI binary without an active app is itself a launch path.
+    if running()? {
+        if probe() {
+            return Ok(());
+        }
+    } else {
         open()?;
     }
     let deadline = Instant::now() + limit;
     while Instant::now() < deadline {
-        if probe() {
+        if running()? && probe() {
             return Ok(());
         }
         thread::sleep(Duration::from_millis(150));
@@ -280,8 +323,9 @@ fn await_ready(
 }
 
 fn herdr_running() -> Result<bool> {
-    // Match the exact app process name; an inconclusive check never opens it.
-    match bounded_command(Path::new("/usr/bin/pgrep"), &["-x", "Herdr"])?
+    // SAFETY: geteuid has no preconditions. Only the current user's process counts.
+    let uid = unsafe { libc::geteuid() }.to_string();
+    match bounded_command(Path::new("/usr/bin/pgrep"), &["-u", &uid, "-x", "Herdr"])?
         .0
         .code()
     {
@@ -292,7 +336,11 @@ fn herdr_running() -> Result<bool> {
 }
 
 fn json_command(binary: &Path, args: &[&str]) -> Result<Value> {
-    let (status, bytes) = bounded_command(binary, args)?;
+    json_command_for(binary, args, COMMAND_TIMEOUT)
+}
+
+fn json_command_for(binary: &Path, args: &[&str], timeout: Duration) -> Result<Value> {
+    let (status, bytes) = bounded_command_for(binary, args, timeout)?;
     ensure!(status.success(), "local Herdr command failed");
     serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid local Herdr response"))
 }
@@ -300,6 +348,14 @@ fn json_command(binary: &Path, args: &[&str]) -> Result<Value> {
 pub(super) fn bounded_command(
     binary: &Path,
     args: &[&str],
+) -> Result<(std::process::ExitStatus, Vec<u8>)> {
+    bounded_command_for(binary, args, COMMAND_TIMEOUT)
+}
+
+pub(super) fn bounded_command_for(
+    binary: &Path,
+    args: &[&str],
+    timeout: Duration,
 ) -> Result<(std::process::ExitStatus, Vec<u8>)> {
     let mut child = Command::new(binary)
         .args(args)
@@ -315,7 +371,7 @@ pub(super) fn bounded_command(
             unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } == 0,
             "cannot bound local Herdr response"
         );
-        let deadline = Instant::now() + COMMAND_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         let mut bytes = Vec::new();
         let mut buffer = [0; 8192];
         let mut eof = false;
@@ -393,10 +449,15 @@ mod tests {
         let opens = Cell::new(0);
         await_ready(
             || {
+                assert_eq!(
+                    opens.get(),
+                    1,
+                    "GUI command was invoked before a confirmed start"
+                );
                 probes.set(probes.get() + 1);
                 probes.get() == 3
             },
-            || Ok(false),
+            || Ok(opens.get() > 0),
             || {
                 opens.set(opens.get() + 1);
                 Ok(())
@@ -416,7 +477,7 @@ mod tests {
         );
         assert!(
             await_ready(
-                || false,
+                || panic!("must not invoke GUI binary on an inconclusive presence check"),
                 || anyhow::bail!("unknown process state"),
                 || panic!("must not open on uncertainty"),
                 Duration::ZERO
@@ -520,9 +581,17 @@ esac
         fs::remove_file(cwd.join("verb")).unwrap();
         fs::write(cwd.join("generation"), "replacement").unwrap();
         assert_eq!(
-            desktop.verify_generation().unwrap_err().to_string(),
-            "Core generation changed"
+            desktop
+                .verify_generation(COMMAND_TIMEOUT)
+                .unwrap_err()
+                .to_string(),
+            "original terminal or process identity lost"
         );
+        // A separate fresh launch can pin the replacement; the stale handle cannot.
+        Desktop::new(&app, &app)
+            .unwrap()
+            .verify_generation(COMMAND_TIMEOUT)
+            .unwrap();
         let unsafe_argv = [
             "/example/pi-routines".into(),
             MODE.into(),
