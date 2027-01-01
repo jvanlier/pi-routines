@@ -30,6 +30,8 @@ flowchart TB
 
 Each routine is identified by `source:name`. Different routines may launch together, including after wake. There is no global capacity limit, repository lock or queue. Stagger heavy routines when authoring them. A second occurrence of the **same** active or unresolved routine is recorded as skipped, not delayed.
 
+P7 implements the scheduler core as a library loop with an injected launcher. It waits on control events or cached deadlines, samples wall time after waking, and reads Git only for explicit deployments. Startup recovery settles pre-intent loss and preserves the last known state and exclusion of possibly started work for a future evidence-based reconciler. Startup or scheduled state errors stop the loop rather than dispatching from untrusted state; a rejected control request does not stop it. The controlled clock is private to the test harness. Wiring the loop to the lifecycle monitor, CLI and service, and measuring real macOS sleep/wake, remain later milestones.
+
 ## Boundaries
 
 - Use an established timezone-aware cron implementation, not a hand-written calendar. Pin tests to the selected dialect and DST rules. MiniJinja renders data, never commands.
