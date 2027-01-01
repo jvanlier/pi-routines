@@ -572,6 +572,59 @@ fn recheck_uses_new_latest_or_stale_tick_and_never_launches_without_intent() {
 }
 
 #[test]
+fn lost_launch_reply_and_failed_failure_record_keep_only_that_routine_excluded() {
+    let mut h = Harness::new("2026-07-13T08:00:00Z");
+    let repo = h.repo("a");
+    weekday(&repo);
+    fs::copy(
+        repo.join("routines/journal.md"),
+        repo.join("routines/other.md"),
+    )
+    .unwrap();
+    git(&repo, &["add", "routines/other.md"]);
+    git(
+        &repo,
+        &[
+            "commit",
+            "-m",
+            "Add independent fixture in the same directory",
+        ],
+    );
+    let mut engine = h.start();
+    engine.deploy("a", &repo).unwrap();
+    let conn = Connection::open(&h.db).unwrap();
+    conn.execute_batch("CREATE TRIGGER reject_event BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'fixture'); END;").unwrap();
+
+    // The fake receives the prompt (after checking committed intent), but the
+    // response is lost and the scheduler cannot persist its uncertainty either.
+    h.launcher.failure = Some(LaunchFailure::Uncertain);
+    h.clock.set("2026-07-13T09:00:00Z");
+    assert!(engine.dispatch_due(&mut h.launcher).is_err());
+    let execution = h.launcher.calls[0].execution;
+    assert_eq!(h.history()[0].status, Status::Starting);
+    assert!(h.history()[0].terminal_ref.is_none());
+    drop(engine);
+    conn.execute_batch("DROP TRIGGER reject_event").unwrap();
+
+    let mut engine = h.start();
+    let id = "a:journal".parse().unwrap();
+    assert_eq!(
+        engine.manual(&mut h.launcher, &id, None).unwrap(),
+        ManualOutcome::Blocked(execution)
+    );
+    engine.dispatch_due(&mut h.launcher).unwrap();
+    assert_eq!(
+        h.launcher
+            .calls
+            .iter()
+            .map(|call| call.id.as_str())
+            .collect::<Vec<_>>(),
+        ["a:journal", "a:other"]
+    );
+    assert_eq!(h.history()[0].status, Status::Starting);
+}
+
+#[test]
 fn launch_failures_and_pre_intent_loss_do_not_replay() {
     let mut h = Harness::new("2026-07-13T08:00:00Z");
     let repo = h.repo("a");

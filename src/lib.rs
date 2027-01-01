@@ -1,5 +1,6 @@
 pub mod calendar;
 pub mod definition;
+pub mod interactive;
 pub mod render;
 pub mod scheduler;
 pub mod source;

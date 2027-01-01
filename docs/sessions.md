@@ -13,6 +13,20 @@ Use Herdr Desktop, never the legacy TUI. Start Desktop if absent and wait for re
 
 Start PiVM and deliver the rendered prompt exactly once. Probe `argv` versus Desktop `task`; do not use both. Test multiline text, quotes, leading dashes, long prompts, skill invocations and effective model/resource selection. Fail visibly rather than falling back from a requested but unavailable slot or resource. Never paste into an unidentified pane. Record stable terminal and session references. `open` focuses the known terminal via `pane.focus`; a closed or unknown target must never relaunch work.
 
+### P9 status: preflight only; production launch parked
+
+The local Rust preflight resolves the authored absolute or `~/` directory to one existing UTF-8 directory, without choosing the repository root or a fallback. It also checks the configured space name. Explicit slots and nonempty resource selections other than `["none"]` are rejected until availability can be verified; empty lists and any inherited `PI_ENABLE` are rejected too. A future adapter must verify the effective PiVM launcher environment, which need not be the scheduler's. The preflight does not start Desktop, resolve a space ID, create a tab, arm Pi or authorize delivery.
+
+**Observed in earlier experiments:** [Desktop](experiments/desktop.md) returned tab/terminal IDs and reattached inert tabs without restarting their processes when Core stayed live. Both `argv` and `task` left the payload in Core launch argv. This does not establish safety if Core or a terminal is lost. Pi-owned moves kept the session ID and changed the session file, but the updated structured observer identified only startup and the initial turn, not the rebuilt runtime. [Outcome observations](outcomes.md#observed-in-a-disposable-pivm) proved scoped reporting and disarming in non-PTY RPC, not in an interactive Desktop tab through a move.
+
+**Required before wiring a runner:**
+
+1. Prove a one-shot delivery route that keeps the prompt out of Core launch argv/task and cannot replay it on terminal loss or restoration. Bind it to the durable intent; a lost create reply or missing reference must never authorize another submission.
+2. Prove invocation-scoped terminal, live session and current file correlation before and after each Pi-owned move, including timely replacement-arm publication when the runtime is rebuilt. Independently distinguish handoff, trust and genuine input waits. Treat missing evidence as uncertainty, not a wait or completion. Do not scrape terminal output or search for the newest transcript.
+3. Verify effective slot/resource readiness before allocation, then verify the exact cwd, safe local space creation under a race, separate named background tabs, and durable terminal/session evidence. In an authorized synthetic Mac trial, run two assignments in the same checkout, move each independently, answer one question and inspect a retained completed tab. Verify no duplicate delivery, focus theft or false wait and that manual continuation cannot affect timing, exclusion or outcomes after disarm.
+
+These integration checks are blocked, not passed by the fake-launcher or outcome tests. No interactive PiVM launch or Desktop restart was attempted for this change. Do not substitute host Pi, the legacy TUI or replay via Core.
+
 ## Worktrunk handoff
 
 Launch in the configured directory, including `master` or `main`. The agent's existing skill creates/selects a task worktree with `wt switch --no-cd` and invokes `move_to_worktree`. The scheduler does not create, lock, move or prune worktrees. This does not protect shared files in a shared directory.
