@@ -4,8 +4,10 @@ use std::{fmt, fs, path::Path, str, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono_tz::Tz;
-use croner::{Cron, parser::CronParser};
+use croner::Cron;
 use serde::Deserialize;
+
+use crate::{calendar::parse_schedule, render::validate_template};
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct RoutineId {
@@ -161,6 +163,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Definition> {
             Some(duration)
         }
     };
+    validate_template(body)?;
     Ok(Definition {
         schedule,
         timezone,
@@ -180,30 +183,4 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Definition> {
 
 fn parse_duration(field: &str, value: &str) -> Result<Duration> {
     humantime::parse_duration(value).with_context(|| format!("{field}: invalid duration"))
-}
-
-fn parse_schedule(value: &str) -> Result<Cron> {
-    const MONTHS: &[&str] = &[
-        "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
-    ];
-    const WEEKDAYS: &[&str] = &["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
-    let upper = value.to_ascii_uppercase();
-    let fields: Vec<_> = upper.split_ascii_whitespace().collect();
-    ensure!(
-        fields.len() == 5,
-        "schedule: expected five Unix cron fields"
-    );
-    // Croner also recognizes Quartz-style modifiers; keep the authored dialect Unix-like.
-    for (field, names) in fields.iter().zip([&[][..], &[], &[], MONTHS, WEEKDAYS]) {
-        for word in field.split(|c: char| c.is_ascii_digit() || matches!(c, '*' | ',' | '-' | '/'))
-        {
-            ensure!(
-                word.is_empty() || names.contains(&word),
-                "schedule: unsupported cron syntax"
-            );
-        }
-    }
-    CronParser::new()
-        .parse(&fields.join(" "))
-        .context("schedule: invalid cron expression")
 }
