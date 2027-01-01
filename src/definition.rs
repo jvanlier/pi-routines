@@ -99,6 +99,10 @@ pub fn validate_file(path: &Path) -> Result<Definition> {
             .and_then(|s| s.to_str())
             .context("expected a UTF-8 filename stem")?;
         validate_component("filename stem", stem)?;
+        ensure!(
+            fs::symlink_metadata(path)?.is_file(),
+            "expected a regular Markdown file, not a symlink or other entry"
+        );
         parse(&fs::read(path)?)
     })()
     .with_context(|| format!("{}", path.display()))

@@ -23,7 +23,7 @@ pub struct Snapshot {
 /// Resolve an explicit checkout and read its local `main` once. The caller owns
 /// alias binding and activation; no state changes if validation fails.
 pub fn read_committed(alias: &str, checkout: &Path) -> Result<Snapshot> {
-    (|| {
+    (|| -> Result<Snapshot> {
         validate_component("source alias", alias)?;
         let output = git(
             "-C",
@@ -32,27 +32,34 @@ pub fn read_committed(alias: &str, checkout: &Path) -> Result<Snapshot> {
                 "rev-parse",
                 "--path-format=absolute",
                 "--is-inside-work-tree",
+                "--show-prefix",
                 "--git-common-dir",
             ],
         )?;
         let common_dir = output
-            .strip_prefix(b"true\n")
+            .strip_prefix(b"true\n\n")
             .and_then(|path| path.strip_suffix(b"\n"))
-            .context("expected a Git working tree")?;
+            .context("expected the root of a Git working tree")?;
         let common_dir = Path::new(OsStr::from_bytes(common_dir))
             .canonicalize()
             .context("resolve canonical Git common directory")?;
-        // Unlike rev-parse's DWIM ref lookup, show-ref --verify needs the exact ref.
+        // Check the full refname and empty symref column: no prefix match, DWIM
+        // fallback to another namespace or indirection to another branch.
         let output = git(
             "--git-dir",
             &common_dir,
-            &["show-ref", "--verify", "--hash", "refs/heads/main"],
+            &[
+                "for-each-ref",
+                "--format=%(refname)%00%(symref)%00%(objectname)",
+                "refs/heads/main",
+            ],
         )
         .context("pin local refs/heads/main")?;
         let revision = str::from_utf8(&output)?
-            .strip_suffix('\n')
-            .context("expected a commit object ID")?;
-        ensure!(is_oid(revision), "expected a commit object ID");
+            .strip_prefix("refs/heads/main\0\0")
+            .and_then(|line| line.strip_suffix('\n'))
+            .filter(|oid| is_oid(oid))
+            .context("cannot pin local refs/heads/main: expected a direct commit ref")?;
         let definitions = read_tree(alias, &common_dir, revision)
             .with_context(|| format!("revision {revision}"))?;
         Ok(Snapshot {
@@ -74,7 +81,7 @@ fn read_tree(
         run(&["cat-file", "-t", revision])? == b"commit\n",
         "local main must point to a commit"
     );
-    let root = run(&["ls-tree", "-z", revision, "--", "routines"])?;
+    let root = run(&["ls-tree", "--full-tree", "-z", revision, "--", "routines"])?;
     let oid = (|| {
         let mut entries = records(&root);
         let (mode, kind, oid, path) = parse_record(entries.next().context("missing directory")?)?;
@@ -86,7 +93,7 @@ fn read_tree(
         Ok::<_, anyhow::Error>(oid)
     })()
     .context("routines/")?;
-    let tree = run(&["ls-tree", "-z", oid]).context("routines/")?;
+    let tree = run(&["ls-tree", "--full-tree", "-z", oid]).context("routines/")?;
     let mut definitions = BTreeMap::new();
     for record in records(&tree) {
         let (mode, kind, oid, name) = parse_record(record).context("routines/")?;

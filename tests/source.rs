@@ -118,6 +118,43 @@ fn committed_read_ignores_dirty_and_staged_files_and_linked_head() {
 }
 
 #[test]
+fn tree_paths_are_root_relative_even_with_core_worktree() {
+    // Re-enter this test in a child to change cwd without disturbing parallel tests.
+    if let Some(repo) = env::var_os("PI_ROUTINES_TEST_CHECKOUT") {
+        let snap = read_committed("fixture", Path::new(&repo)).unwrap();
+        assert_eq!(snap.definitions.keys().next().unwrap().name(), "synthetic");
+        assert_eq!(snap.definitions.len(), 1);
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let repo = init(temp.path());
+    fs::write(repo.join(ROUTINE), COMMITTED).unwrap();
+    let sub = repo.join("sub");
+    fs::create_dir_all(sub.join("routines")).unwrap();
+    fs::write(sub.join("routines/decoy.md"), COMMITTED).unwrap();
+    commit(&repo);
+    git(&repo, &["config", "core.worktree", repo.to_str().unwrap()]);
+    let output = Command::new(env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "tree_paths_are_root_relative_even_with_core_worktree",
+        ])
+        .current_dir(&sub)
+        .env("PI_ROUTINES_TEST_CHECKOUT", &repo)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    let error = read_committed("fixture", &sub).err().unwrap();
+    assert!(format!("{error:#}").contains("root of a Git working tree"));
+}
+
+#[test]
 fn same_checkout_basename_and_filename_are_namespaced_by_explicit_alias() {
     let temp = tempfile::tempdir().unwrap();
     let first = init(&temp.path().join("first"));
@@ -174,6 +211,8 @@ fn rejects_missing_directory_symlinks_invalid_stems_and_bad_blobs() {
     fs::remove_file(repo.join("routines")).unwrap();
     fs::create_dir(repo.join("routines")).unwrap();
     symlink("../ignored.md", repo.join(ROUTINE)).unwrap();
+    let local_error = validate_file(&repo.join(ROUTINE)).err().unwrap();
+    assert!(format!("{local_error:#}").contains("symlink"));
     let revision = commit(&repo);
     assert_rejected(&repo, &revision, ROUTINE, "symlink");
 
@@ -234,5 +273,12 @@ fn requires_local_main_without_fallback_to_a_tag_or_remote_tracking_ref() {
         &["update-ref", "refs/remotes/origin/main", &revision],
     );
     git(&repo, &["tag", "refs/heads/main"]);
+    git(&repo, &["update-ref", "refs/heads/main/nested", &revision]);
     assert_rejected(&repo, "refs/heads/main", "fixture", "pin local");
+    git(&repo, &["update-ref", "-d", "refs/heads/main/nested"]);
+    git(
+        &repo,
+        &["symbolic-ref", "refs/heads/main", "refs/heads/other"],
+    );
+    assert_rejected(&repo, "refs/heads/main", "fixture", "direct commit ref");
 }
