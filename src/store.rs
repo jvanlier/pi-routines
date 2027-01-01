@@ -6,7 +6,9 @@ use std::fmt;
 use std::path::Path;
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior::Immediate, params};
+use rusqlite::{
+    Connection, OptionalExtension, Row, Transaction, TransactionBehavior::Immediate, params,
+};
 
 const MIGRATIONS: &[&str] = &[include_str!("store/001.sql")];
 
@@ -296,6 +298,33 @@ impl Store {
     /// Replace exactly one source snapshot. `at` is the activation instant, not a tick.
     /// Existing executions retain copied definitions and revisions.
     pub fn deploy(&mut self, snapshot: Snapshot<'_>, at: i64) -> Result<DeploymentChanges> {
+        let tx = self.0.transaction_with_behavior(Immediate)?;
+        let changes = Self::stage_deploy(&tx, snapshot, at)?;
+        tx.commit()?;
+        Ok(changes)
+    }
+
+    /// Prepare the replacement timers from the staged state. Neither the snapshot
+    /// nor its timers become active if preparation or commit fails.
+    pub(crate) fn deploy_prepared<T>(
+        &mut self,
+        snapshot: Snapshot<'_>,
+        activation: impl FnOnce() -> i64,
+        prepare: impl FnOnce(Vec<DeployedRoutine>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<(DeploymentChanges, T)> {
+        let tx = self.0.transaction_with_behavior(Immediate)?;
+        let alias = snapshot.alias;
+        let changes = Self::stage_deploy(&tx, snapshot, activation())?;
+        let prepared = prepare(Self::read_routines(&tx, Some(alias))?)?;
+        tx.commit()?;
+        Ok((changes, prepared))
+    }
+
+    fn stage_deploy(
+        tx: &Transaction<'_>,
+        snapshot: Snapshot<'_>,
+        at: i64,
+    ) -> Result<DeploymentChanges> {
         let Snapshot {
             alias,
             repository,
@@ -317,7 +346,6 @@ impl Store {
             }
         }
         let repository = repository.as_os_str().as_encoded_bytes();
-        let tx = self.0.transaction_with_behavior(Immediate)?;
         let current: Option<(Vec<u8>, String)> = tx
             .query_row(
                 "SELECT repository, revision FROM sources WHERE alias = ?1",
@@ -381,7 +409,7 @@ impl Store {
         }
         for name in previous.into_keys() {
             if let Some(execution) = blocker(
-                &tx,
+                tx,
                 RoutineId {
                     source: alias,
                     name: &name,
@@ -395,18 +423,22 @@ impl Store {
             )?;
             changes.removed.push(name);
         }
-        tx.commit()?;
         Ok(changes)
     }
 
     pub fn routines(&self) -> Result<Vec<DeployedRoutine>> {
-        let mut query = self.0.prepare(
+        Self::read_routines(&self.0, None)
+    }
+
+    fn read_routines(conn: &Connection, alias: Option<&str>) -> Result<Vec<DeployedRoutine>> {
+        let mut query = conn.prepare(
             "SELECT r.*, s.revision, s.generation, c.tick FROM routines r
              JOIN sources s ON s.alias = r.source
-             LEFT JOIN checkpoints c USING (source, name) ORDER BY r.source, r.name",
+             LEFT JOIN checkpoints c USING (source, name)
+             WHERE ?1 IS NULL OR r.source = ?1 ORDER BY r.source, r.name",
         )?;
         Ok(query
-            .query_map([], |row| {
+            .query_map([alias], |row| {
                 Ok(DeployedRoutine {
                     source: row.get("source")?,
                     revision: row.get("revision")?,
@@ -429,6 +461,41 @@ impl Store {
         now: i64,
     ) -> Result<Claim> {
         let tx = self.0.transaction_with_behavior(Immediate)?;
+        let claim = Self::stage_claim(&tx, id, generation, trigger, now)?;
+        tx.commit()?;
+        Ok(claim)
+    }
+
+    /// Check time after taking the writer lock. For a fresh, renderable claim,
+    /// the checkpoint, execution and launch intent are committed together.
+    pub(crate) fn claim_prepared(
+        &mut self,
+        id: RoutineId<'_>,
+        generation: i64,
+        digest: Option<&str>,
+        decision: impl FnOnce() -> Option<(Trigger, i64)>,
+    ) -> Result<Option<Claim>> {
+        let tx = self.0.transaction_with_behavior(Immediate)?;
+        let Some((trigger, now)) = decision() else {
+            return Ok(None);
+        };
+        let claim = Self::stage_claim(&tx, id, generation, trigger, now)?;
+        if let (Claim::Claimed(execution), Some(digest)) = (&claim, digest)
+            && !write_intent(&tx, *execution, digest, now)?
+        {
+            return Err(Error::InvalidTransition);
+        }
+        tx.commit()?;
+        Ok(Some(claim))
+    }
+
+    fn stage_claim(
+        tx: &Transaction<'_>,
+        id: RoutineId<'_>,
+        generation: i64,
+        trigger: Trigger,
+        now: i64,
+    ) -> Result<Claim> {
         let (current, activated_at): (i64, i64) = tx.query_row(
             "SELECT s.generation, r.activated_at FROM routines r JOIN sources s ON s.alias = r.source
              WHERE r.source = ?1 AND r.name = ?2",
@@ -438,7 +505,7 @@ impl Store {
         if current != generation {
             return Err(Error::SnapshotChanged);
         }
-        let blocked_by = blocker(&tx, id)?;
+        let blocked_by = blocker(tx, id)?;
         let (tick, reference_at, status) = match trigger {
             Trigger::Manual { reference_at } => {
                 if let Some(execution) = blocked_by {
@@ -497,7 +564,6 @@ impl Store {
             ],
         )?;
         let execution = tx.last_insert_rowid();
-        tx.commit()?;
         Ok(match status {
             Status::SkippedStale => Claim::SkippedStale(execution),
             _ => match overlap {
@@ -533,17 +599,10 @@ impl Store {
     /// The caller may invoke the launcher only after this returns `true`. A
     /// persisted intent, including one found after a restart, never authorizes replay.
     pub fn authorize_launch(&mut self, id: i64, digest: &str, at: i64) -> Result<bool> {
-        if !bounded(digest, 256) {
-            return Err(Error::Invalid("prompt digest"));
-        }
         let tx = self.0.transaction_with_behavior(Immediate)?;
-        let updated = tx.execute(
-            "UPDATE executions SET intent_at = ?2, prompt_digest = ?3
-             WHERE id = ?1 AND status = 0 AND intent_at IS NULL",
-            params![id, at, digest],
-        )?;
+        let updated = write_intent(&tx, id, digest, at)?;
         tx.commit()?;
-        Ok(updated == 1)
+        Ok(updated)
     }
 
     /// Persist the event and its effects together. The lifecycle monitor decides
@@ -698,6 +757,17 @@ impl Store {
             },
         ).optional()?)
     }
+}
+
+fn write_intent(tx: &Transaction<'_>, id: i64, digest: &str, at: i64) -> Result<bool> {
+    if !bounded(digest, 256) {
+        return Err(Error::Invalid("prompt digest"));
+    }
+    Ok(tx.execute(
+        "UPDATE executions SET intent_at = ?2, prompt_digest = ?3
+         WHERE id = ?1 AND status = 0 AND intent_at IS NULL",
+        params![id, at, digest],
+    )? == 1)
 }
 
 fn valid_id(id: &str) -> bool {
