@@ -121,6 +121,92 @@ fn failed_commit_releases_no_data() {
     assert!(!redeemed);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn core_identity_change_closes_the_socket_without_releasing_data() {
+    use std::{io::Read, os::unix::net::UnixStream};
+
+    use super::{
+        desktop::Terminal,
+        wrapper::{FixtureRecipe, Rendezvous},
+    };
+
+    let outside = tempfile::tempdir().unwrap();
+    let (mut store, pending) = wrapper_fixture(&outside.path().join("probe.sqlite"));
+    assert!(
+        store
+            .authorize_launch(pending.execution, &pending.digest, 20)
+            .unwrap()
+    );
+    store
+        .record(
+            pending.execution,
+            Evidence {
+                sequence: 1,
+                turn: None,
+                at: 20,
+                kind: EventKind::Terminal("t1"),
+                detail: "synthetic Core terminal",
+            },
+        )
+        .unwrap();
+
+    let fixture = tempfile::Builder::new()
+        .prefix("pi-routines-desktop.")
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let cwd = fixture.path().join("main");
+    fs::create_dir(&cwd).unwrap();
+    let suffix = fixture
+        .path()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split_once('.')
+        .unwrap()
+        .1;
+    fs::write(
+        cwd.join("README.md"),
+        format!("Synthetic Desktop fixture {suffix}."),
+    )
+    .unwrap();
+    let pivm = outside.path().canonicalize().unwrap().join("pivm");
+    fs::write(&pivm, "not an executable").unwrap();
+    let rendezvous = Rendezvous::bind(&pending, fixture.path()).unwrap();
+    let argv = rendezvous.argv(&pending).unwrap();
+    let socket = Path::new("/private/tmp")
+        .join(format!("pr-{}", pending.reference()))
+        .join("socket");
+    let mut peer = UnixStream::connect(&socket).unwrap();
+    let terminal = |created_ms| Terminal {
+        address: "t1".into(),
+        pid: std::process::id() as i32,
+        created_ms,
+        keep: false,
+        state: "live".into(),
+        cwd: cwd.clone(),
+        argv: argv.to_vec(),
+        first_message: None,
+    };
+    let error = rendezvous
+        .release_with(
+            &pending,
+            &mut store,
+            &terminal(1),
+            FixtureRecipe {
+                cwd: cwd.clone(),
+                pivm,
+                extensions: vec![],
+            },
+            || Ok(terminal(2)),
+        )
+        .unwrap_err();
+    assert_eq!(error.to_string(), "terminal changed before release");
+    assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    assert!(UnixStream::connect(socket).is_err());
+}
+
 #[test]
 fn lost_reply_does_not_restore_grant() {
     let root = tempfile::tempdir().unwrap();

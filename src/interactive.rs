@@ -9,6 +9,11 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 
+#[cfg(target_os = "macos")]
+pub mod desktop;
+#[cfg(target_os = "macos")]
+pub mod wrapper;
+
 use crate::{
     definition::Definition,
     scheduler::{Launch, prompt_digest},
