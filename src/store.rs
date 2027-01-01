@@ -10,7 +10,10 @@ use rusqlite::{
     Connection, OptionalExtension, Row, Transaction, TransactionBehavior::Immediate, params,
 };
 
-const MIGRATIONS: &[&str] = &[include_str!("store/001.sql")];
+const MIGRATIONS: &[&str] = &[include_str!("store/001.sql"), include_str!("store/002.sql")];
+
+#[path = "store/outcomes/mod.rs"]
+pub mod outcomes;
 
 #[cfg(test)]
 #[path = "store/tests.rs"]
@@ -610,6 +613,13 @@ impl Store {
     /// After finalization, only trusted recovery may add observations or references
     /// to an unresolved execution; it cannot change the finished outcome.
     pub fn record(&mut self, id: i64, evidence: Evidence<'_>) -> Result<()> {
+        let tx = self.0.transaction_with_behavior(Immediate)?;
+        Self::stage_record(&tx, id, evidence)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn stage_record(tx: &Transaction<'_>, id: i64, evidence: Evidence<'_>) -> Result<()> {
         let Evidence {
             sequence,
             turn,
@@ -620,7 +630,6 @@ impl Store {
         if detail.len() > 1024 || detail.chars().any(char::is_control) {
             return Err(Error::Invalid("evidence detail"));
         }
-        let tx = self.0.transaction_with_behavior(Immediate)?;
         let (status, unresolved, intent): (Status, bool, bool) = tx
             .query_row(
                 "SELECT status, unresolved, intent_at IS NOT NULL FROM executions WHERE id = ?1",
@@ -700,7 +709,6 @@ impl Store {
             "INSERT INTO events VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![id, sequence, turn, at, label, value, detail],
         )?;
-        tx.commit()?;
         Ok(())
     }
 
