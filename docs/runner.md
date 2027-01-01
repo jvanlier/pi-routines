@@ -1,0 +1,28 @@
+# Persistence and launch boundaries
+
+The native daemon owns scheduling and direct macOS launch. Proposed private state: `~/.local/share/pi-routines/routines.db` plus rotated operational logs. Keep the control socket in a private user directory. No guest or other user should be able to issue daemon commands or write scheduling records.
+
+## SQLite contract
+
+| Logical record | Minimum evidence                                                                                                                               |
+|----------------|------------------------------------------------------------------------------------------------------------------------------------------------|
+| Routine        | Source alias and filename stem, committed template snapshot and source revision, activation and last handled schedule checkpoint               |
+| Execution      | Unique ID, trigger kind, reference instant and timezone, prompt digest, status, launch intent, terminal/session references and unresolved flag |
+| Event          | Execution, sequence, turn, timestamp, transition and bounded sanitized detail                                                                  |
+| Notification   | Execution, type, wait episode if relevant and delivery state                                                                                   |
+
+Bind each source alias to its canonical Git common directory in private state. Scope checkpoints, overlap, history and deployment transactions to the source and routine name. Store the source commit on each execution. Two sources with identical filenames and ticks must not suppress each other. Namespacing does not isolate OS credentials, mounts or the shared database; use only mutually trusted sources. Never expose another source's templates or state to guests.
+
+Keep the schema small. Enforce unique scheduled occurrences by routine and absolute tick. Give manual assignments distinct identities even for the same reference time. Preserve the schedule checkpoint beyond history cleanup to prevent replay after clock changes. Never identify an assignment solely by a PID, tab name or session file path.
+
+1. In a short transaction reject duplicate occurrences, check active status OR unresolved flag for the same routine and record either a skipped tick or an exclusive start claim. Advance schedule state consistently with the decision. Serialize races between manual and scheduled requests. Manual claims leave the schedule checkpoint untouched.
+2. Validate the exact rendered input and persist intent **before** invoking Herdr or PiVM. Do not hold a database transaction open through a process launch. If persistence fails, do not launch.
+3. Attach observed terminal, process and session evidence. Accept only correlated transitions, ignore duplicates and persist finalization before notifying. Store references rather than full conversations or raw prompt content.
+4. Reconcile incomplete evidence on restart. SQLite cannot make external side effects transactional. A crash after intent is not permission to replay. See [recovery](lifecycle.md).
+
+## Trust boundaries
+
+- Trust the single user, reviewed routine files and executable. PiVM remains the sandbox, not a substitute for reviewing prompts with authenticated tools. Do not add a separate agent permission framework.
+- Validate IDs, sizes, existing directories, symlink targets and supported options. Keep prompts as data and pass arguments without shell interpolation. Do not expose a generic host command endpoint or allow guest events to choose executables, paths or links.
+- Separate local user control from guest reporting. A guest can provide bounded evidence only for its own assignment. Monitor process loss independently. Verify the selected transport across PiVM and worktree changes.
+- Keep state, credentials and logs outside guest-visible mounts, including repository root mounts. Restrict permissions on the database, sidecars, backups and socket. Redact prompts, transcripts, tokens and sensitive tool output from logs and notifications.
