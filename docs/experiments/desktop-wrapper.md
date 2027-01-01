@@ -50,6 +50,16 @@ Only after separate authorization to run this **exact** trial on the already-run
 
 ## Native trust: separate, not run
 
+### Existing login: blocked by PiVM staging
+
+For installed PiVM supervisor `fac8aa9ed1c1`, the account name is not the reason a same-login trial is blocked. The launcher unconditionally calls `stageConfig` with its real host home before starting the guest session. Staging reads the host Pi settings and prepares the guest agent directory and config share from host resources, including eligible extensions, context, model and MCP configuration. There is no supported per-invocation source selector or no-host-config mode in this launcher. `--no-handoffs` excludes handoff mounts, not configuration staging; `pivm shell` uses the same staging path and is not an isolated bootstrap.
+
+Pi's `--agent-dir` can select synthetic agent settings inside the guest, and its discovery flags can limit what Pi loads. Those arguments are processed *after* PiVM has staged host files and the guest entrypoint has installed links. They do not prove host staging was skipped. `defaultProjectTrust` is agent-directory-only; a checkout `.pi/settings.json` cannot force the native dialog. An offline test of the installed settings filter using literal synthetic inputs confirmed that `ask`, `always`, and `never` survive staging unchanged. No personal settings, sources, inputs, or handoffs were inspected, and no session or prompt was started.
+
+To qualify the existing login, a supported PiVM launch must either select a synthetic staging source or skip personal staging entirely **before** its first host-config read. Then verify that Pi boots with fresh synthetic agent settings (`defaultProjectTrust = "ask"`), no saved decisions or pre-trust handlers, and no path that submits model work if the expected dialog is absent. Ordinary approved maintenance and the narrow shared login mount are separate from that proof. Until these gates can be proved, retain the isolated-login guard; do not bypass it by changing `HOME`, editing staged or personal settings, or substituting a direct guest launch.
+
+### Isolated-login runbook
+
 This is an observation-only test. Do not use the already approved two-assignment trial as authorization. It needs a separately authorized **already-running Desktop** in a dedicated macOS login named `pi-routines-fixture` with actual home `/Users/pi-routines-fixture`, an already prepared PiVM base built only from synthetic configuration, and an empty disposable shared mount. Do not set `HOME` to impersonate that login, copy a personal base/credentials, install tools, or edit the owner's settings. If the isolated login and base are not already available, stop. The preflight rejects the normal login before reading its Pi config, requires just the fixture settings `{"defaultProjectTrust":"ask"}`, and rejects other staged config, shared contents and ancestor context files. The fresh fixture's synthetic `.pi/skills` causes Pi to ask about trust.
 
 Use the same build and fresh fixture preparation above, in the dedicated login. After separate consent for this exact fixture, run its check-only mode first:
