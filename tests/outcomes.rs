@@ -403,6 +403,10 @@ fn handoff_retires_old_arm_before_idle_and_preserves_one_assignment() {
     a.signal(6, Signal::Exited { clean: true });
     assert_eq!(a.execution().status, Status::Working);
     original.event("session_shutdown");
+    assert_eq!(
+        original.send(json!({"event":"startup", "reason":"resume", "restored":true}))["registered"],
+        false
+    );
     a.reopen();
     let entry = a.channel.extension();
     let selector = entry.parent().unwrap().join("current");
@@ -427,13 +431,13 @@ fn handoff_retires_old_arm_before_idle_and_preserves_one_assignment() {
             )
             .is_err()
     );
-    // Model a runtime rebuild in the original process with the same -e path.
+    let mut impostor = Runtime::new(&a.channel.extension());
+    assert_eq!(impostor.send(json!({"event":"startup", "session":"wrong-session", "reason":"resume", "restored":true}))["registered"], false);
+    assert_eq!(impostor.event("before_agent_start")["registered"], false);
+    // The original process has already rebuilt using the same -e path; it can
+    // pick up a just-published binding before its first continuation.
     let mut runtime = original;
-    assert_eq!(runtime.send(json!({"event":"startup", "session":"wrong-session", "reason":"resume", "restored":true}))["registered"], false);
-    assert_eq!(
-        runtime.send(json!({"event":"startup", "reason":"resume", "restored":true}))["registered"],
-        true
-    );
+    assert_eq!(runtime.event("before_agent_start")["registered"], true);
     assert!(
         a.observing(a.next, 12, "wrong-session", Signal::Attached)
             .is_err()
@@ -514,6 +518,25 @@ fn resume_invalidates_pre_question_success_with_or_without_early_observation() {
         a.signal(8, Signal::Settled { clean: true });
         assert_eq!(a.execution().status, Status::Waiting);
     }
+}
+
+#[test]
+fn resume_does_not_read_an_in_progress_report_frame() {
+    let mut a = Assignment::new(true);
+    let mut runtime = a.attached();
+    a.start(&mut runtime, 1, 3);
+    assert!(runtime.report("success"));
+    let report = a.dir().join("report-1.json");
+    let complete = fs::read(&report).unwrap();
+    fs::write(&report, &complete[..5]).unwrap();
+    a.signal(4, Signal::Question);
+    a.signal(5, Signal::Resume);
+    assert_eq!(a.execution().status, Status::Working);
+    fs::write(report, complete).unwrap();
+    a.signal(6, Signal::ResultReady(1));
+    a.end(&mut runtime, 1, 7, true);
+    a.signal(8, Signal::Settled { clean: true });
+    assert_eq!(a.execution().status, Status::Waiting);
 }
 
 #[test]

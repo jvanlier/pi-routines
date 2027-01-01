@@ -313,14 +313,13 @@ impl State {
                 }
                 self.question = false;
                 if self.open_turn {
-                    let Ok(report) = channel.report(self.current_turn()) else {
+                    let Ok(started) = channel.report_started(self.current_turn()) else {
                         return Ok(Decision::invalid(true));
                     };
-                    if self.early_report.is_some() && self.early_report != report {
+                    if self.early_report.is_some() && !started {
                         return Ok(Decision::invalid(true));
                     }
-                    self.discard_turn_result |=
-                        matches!(report, Some(Report::Success | Report::NeedsAttention));
+                    self.discard_turn_result |= started;
                 }
                 self.work()
             }

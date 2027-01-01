@@ -170,6 +170,19 @@ impl Channel {
         self.turn_record("report", turn)
     }
 
+    // A user response can race the writer. Existence establishes that the
+    // report started; only a subsequent tool/turn boundary may read its payload.
+    pub(super) fn report_started(&self, turn: u32) -> Result<bool> {
+        match open_at(&self.dir, &format!("report-{turn}.json"), libc::O_RDONLY) {
+            Ok(file) => {
+                ensure!(file.metadata()?.is_file(), "not a regular outcome report");
+                Ok(true)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     pub(super) fn seal(&self, turn: u32) -> Result<Option<Report>> {
         self.turn_record("turn", turn)
     }

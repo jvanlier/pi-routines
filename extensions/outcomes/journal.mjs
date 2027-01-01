@@ -39,20 +39,24 @@ function exclusive(path, bytes) {
 }
 
 export function wire(pi, parameters, root) {
-  let dir, execution, session, turn = 0, active = false, closed = false, result;
+  let dir, execution, session, turn = 0, active = false, closed = false, result, retry = false;
   const close = () => {
     if (closed) return;
     closed = true;
     active = false;
     if (execution) pi.setActiveTools(pi.getActiveTools().filter((name) => name !== TOOL));
   };
-  const enabled = () => {
-    if (closed) return false;
+  const notDisarmed = () => {
     try {
       lstatSync(join(dir, 'disarmed'));
     } catch (error) {
       if (error.code === 'ENOENT') return true;
     }
+    return false;
+  };
+  const enabled = () => {
+    if (closed) return false;
+    if (notDisarmed()) return true;
     close();
     return false;
   };
@@ -65,19 +69,19 @@ export function wire(pi, parameters, root) {
       return false;
     }
   };
-  pi.on('session_start', (event, ctx) => {
-    if (execution || closed || !['startup', 'resume', 'reload'].includes(event.reason)) return;
+  const armRuntime = (ctx, allowInitial) => {
+    if (execution || closed) return;
     try {
       const selected = readText(join(root, 'current'), 32);
       if (!/^[0-9a-f]{32}$/.test(selected)) return;
       dir = join(root, `binding-${selected}`);
-      if (!lstatSync(dir).isDirectory() || !enabled()) return;
+      if (!lstatSync(dir).isDirectory() || !notDisarmed()) return;
       const arm = JSON.parse(readText(join(dir, 'arm.json'), LIMIT));
       if (Object.keys(arm).length !== 3 || arm.v !== 1 || arm.execution !== selected ||
           (arm.session !== null && !id(arm.session))) return;
       session = ctx.sessionManager.getSessionId();
       if (!id(session) || (arm.session === null
-        ? event.reason !== 'startup' || ctx.sessionManager.getEntries().some((entry) => entry.type === 'message')
+        ? !allowInitial || ctx.sessionManager.getEntries().some((entry) => entry.type === 'message')
         : arm.session !== session)) return;
       exclusive(join(dir, 'consumed'), '');
       execution = arm.execution;
@@ -107,8 +111,21 @@ export function wire(pi, parameters, root) {
         return { content: [{ type: 'text', text: 'Routine result submitted.' }], details: {} };
       },
     });
+  };
+  pi.on('session_start', (event, ctx) => {
+    if (!['startup', 'resume', 'reload'].includes(event.reason)) return;
+    armRuntime(ctx, event.reason === 'startup');
+    retry = !execution && !closed;
   });
-  pi.on('before_agent_start', () => { if (execution) enabled(); });
+  pi.on('before_agent_start', (_event, ctx) => {
+    if (retry) {
+      retry = false;
+      // A handoff selector can arrive just after the runtime rebuild. Only a
+      // session-bound, unused replacement can activate on this second check.
+      armRuntime(ctx, false);
+    }
+    if (execution) enabled();
+  });
   pi.on('turn_start', () => {
     if (!execution || !enabled()) return;
     if (active || ++turn > TURNS) return close();
