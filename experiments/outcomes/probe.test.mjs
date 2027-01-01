@@ -65,13 +65,14 @@ for (const [scenario, outcome] of [
   ['missing-result', 'missing-result'], ['question', 'needs-attention'], ['abort', 'aborted'],
   ['late-model-error', 'model-error'], ['shutdown', 'incomplete'], ['unknown-turn', 'unknown-turn'],
   ['lost-turn-end', 'invalid-evidence'], ['conflicting-result', 'invalid-result'],
+  ['invalid-status', 'invalid-result'], ['unknown-settle', 'unknown-turn'],
 ]) {
   test(scenario, async (t) => {
     const dir = fixture(t);
     writeRecord(join(dir, 'arm.json'), { execution });
     const { fire, report, tools } = runtime(dir);
     fire('turn_start');
-    if (scenario !== 'missing-result') await report('success');
+    if (!['missing-result', 'invalid-status'].includes(scenario)) await report('success');
     if (scenario === 'question') {
       await tools.get('probe_question').execute('', {}, undefined, undefined, { hasUI: true, ui: {
         confirm: () => { fire('ui_prompt_start', { title: 'not persisted' }); return false; },
@@ -80,6 +81,12 @@ for (const [scenario, outcome] of [
     } else if (scenario === 'conflicting-result') {
       await assert.rejects(() => report('failure'), /repeated/);
       clean(fire);
+    } else if (scenario === 'invalid-status') {
+      await assert.rejects(() => report('bogus'), /invalid/);
+      clean(fire);
+    } else if (scenario === 'unknown-settle') {
+      fire('turn_end', { outcome: 'completed' });
+      fire('agent_settled');
     } else if (scenario === 'abort') fire('agent_settled', { aborted: true });
     else if (scenario === 'shutdown') fire('session_shutdown');
     else if (scenario === 'lost-turn-end') fire('agent_settled', { aborted: false });
@@ -87,6 +94,8 @@ for (const [scenario, outcome] of [
       fire('turn_end', { outcome: 'completed' });
       fire('turn_start');
       fire('message_end', { message: { role: 'assistant', stopReason: 'error', errorMessage: 'not persisted' } });
+      fire('turn_end', { outcome: 'error' });
+      fire('turn_start'); // A later successful retry does not erase the error.
       clean(fire);
     } else if (scenario === 'unknown-turn') {
       fire('turn_end');
@@ -114,6 +123,21 @@ for (const scenario of ['wrong turn', 'gap', 'oversize', 'partial', 'symlink']) 
     assert.equal(inspect(dir, execution).outcome, 'invalid-evidence');
   });
 }
+
+test('journal exhaustion cannot supply an implicit settle', async (t) => {
+  const dir = fixture(t);
+  writeRecord(join(dir, 'arm.json'), { execution });
+  const { fire, report } = runtime(dir);
+  fire('turn_start');
+  await report('success');
+  for (let i = 0; i < 32; i++) {
+    fire('turn_end', { outcome: 'completed' });
+    fire('turn_start');
+  }
+  clean(fire);
+  assert.equal(readRecord(join(dir, 'event-32.json')), undefined);
+  assert.equal(inspect(dir, execution, { guest: 'clean-exit' }).outcome, 'incomplete');
+});
 
 test('forced interruption leaves durable prefix without proving guest termination', { timeout: 5000 }, async (t) => {
   const dir = fixture(t);
