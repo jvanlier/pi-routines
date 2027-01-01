@@ -21,9 +21,7 @@ Keep the same execution across the move. Correlate the new session file and re-e
 
 ## Scheduled-only outcome reporting
 
-Proposed Pi extension: `routine_result(status, summary)` with `success`, `failure` or `needs_attention`. `needs_attention` means interactive waiting or immediate headless failure. Scope reports to execution and turn. Observe starts, ends, questions, API errors, aborts and process loss independently. Apply the [outcome rules](lifecycle.md); disarm on finalization, including after manual continuation or restore. Ordinary Pi sessions must remain unchanged.
-
-Prove an opt-in packaging path and narrow guest-to-host channel. The existing relay may not support arbitrary messages. Do not grant guest access to the SQLite database or user control socket. Record what can survive a daemon restart before promising recovery.
+The [outcome protocol](outcomes.md) implements opt-in `routine_result(status, summary)`, the mounted-file receiver, and durable lifecycle decisions. The extension is not installed or auto-discovered. A host monitor must supply independent evidence of the session, turns, questions and process lifecycle; reporting files cannot supply it. Wiring production launch, worktree moves and guest observation remains downstream work.
 
 ## Headless mode
 
