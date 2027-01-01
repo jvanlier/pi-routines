@@ -27,6 +27,14 @@ fn run(invoked_at: DateTime<Utc>) -> Result<()> {
     let Some(command) = args.next() else {
         return Ok(());
     };
+    #[cfg(target_os = "macos")]
+    if command == pi_routines::interactive::wrapper::MODE {
+        let reference = args.next().context("missing wrapper reference")?;
+        ensure!(args.next().is_none(), "unexpected wrapper arguments");
+        let reference = reference.to_str().context("invalid wrapper reference")?;
+        return pi_routines::interactive::wrapper::run(reference)
+            .map_err(|_| anyhow::anyhow!("Desktop wrapper denied or failed"));
+    }
     ensure!(command == "render", "{USAGE}");
     let file = args.next().context(USAGE)?;
     let at = if let Some(flag) = args.next() {

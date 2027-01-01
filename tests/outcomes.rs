@@ -191,6 +191,56 @@ impl Assignment {
 }
 
 #[test]
+fn observed_trust_suspends_startup_budget_without_implying_approval_or_work() {
+    let mut a = Assignment::new(true);
+    assert_eq!(a.store.outcome_startup_deadline(a.id).unwrap(), Some(601));
+    let status_event = |a: &mut Assignment, sequence, at, signal| {
+        a.store.record_outcome(
+            a.id,
+            &a.channel,
+            Observation {
+                sequence,
+                at,
+                session: None,
+                signal,
+            },
+        )
+    };
+    assert!(status_event(&mut a, 1, 10, Signal::TrustResume).is_err());
+    assert_eq!(
+        status_event(&mut a, 1, 100, Signal::TrustWait).unwrap(),
+        Applied::Recorded
+    );
+    assert_eq!(a.execution().status, Status::Waiting);
+    assert_eq!(a.store.outcome_startup_deadline(a.id).unwrap(), None);
+    a.reopen();
+    assert_eq!(a.store.outcome_startup_deadline(a.id).unwrap(), None);
+    assert_eq!(
+        status_event(&mut a, 2, 1_000, Signal::TrustResume).unwrap(),
+        Applied::Recorded
+    );
+    assert_eq!(a.execution().status, Status::Starting);
+    assert_eq!(a.store.outcome_startup_deadline(a.id).unwrap(), Some(1_501));
+    assert_eq!(
+        a.store
+            .outcome_timing(a.id)
+            .unwrap()
+            .unwrap()
+            .waiting_seconds,
+        900
+    );
+    assert_eq!(
+        a.store.outcome_timing(a.id).unwrap().unwrap().first_work_at,
+        None
+    );
+
+    let mut headless = Assignment::new(false);
+    assert!(status_event(&mut headless, 1, 5, Signal::TrustWait).is_err());
+    let mut expired = Assignment::new(true);
+    assert!(status_event(&mut expired, 1, 601, Signal::TrustWait).is_err());
+}
+
+#[test]
 fn scheduled_only_and_headless_success_requires_independent_exit() {
     let mut a = Assignment::new(false);
     let mut ordinary = Runtime::new(&a.channel.extension());

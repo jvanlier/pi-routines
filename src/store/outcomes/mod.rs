@@ -24,6 +24,10 @@ pub enum Signal {
     },
     Question,
     Resume,
+    /// A correlated Pi trust dialog is actually blocked, not a pre-trust hook.
+    TrustWait,
+    /// The observed trust dialog ended; this does not assert approval.
+    TrustResume,
     /// Final agent settle, not an idle indicator or intermediate retry. An adapter
     /// must withhold this event until it can rule out a runtime handoff.
     Settled {
@@ -93,6 +97,10 @@ struct State {
     last_at: i64,
     phase: Phase,
     timing: Timing,
+    #[serde(default)]
+    startup_deadline: Option<i64>,
+    #[serde(default)]
+    trust_since: Option<i64>,
 }
 
 impl State {
@@ -116,6 +124,8 @@ impl State {
             last_at: at,
             phase: Phase::Unknown,
             timing: Timing::default(),
+            startup_deadline: interactive.then(|| at.saturating_add(600)),
+            trust_since: None,
         }
     }
 
@@ -212,6 +222,45 @@ impl State {
             "stale outcome session"
         );
         match input.signal {
+            TrustWait => {
+                ensure!(
+                    self.interactive
+                        && self
+                            .startup_deadline
+                            .is_none_or(|deadline| input.at < deadline)
+                        && !self.open_turn
+                        && !self.question
+                        && self.trust_since.is_none()
+                        && current != Status::Stopping,
+                    "unexpected project trust wait"
+                );
+                self.trust_since = Some(input.at);
+                self.phase = Phase::Waiting;
+                return Ok(Decision::transition(
+                    Status::Waiting,
+                    "project trust dialog",
+                ));
+            }
+            TrustResume => {
+                ensure!(
+                    current == Status::Waiting,
+                    "project trust dialog is not active"
+                );
+                let since = self
+                    .trust_since
+                    .take()
+                    .context("project trust dialog was not observed")?;
+                self.startup_deadline = self
+                    .startup_deadline
+                    .map(|deadline| deadline.saturating_add(input.at.saturating_sub(since)));
+                self.phase = Phase::Unknown;
+                let status = if self.timing.first_work_at.is_some() {
+                    Status::Working
+                } else {
+                    Status::Starting
+                };
+                return Ok(Decision::transition(status, "project trust dialog ended"));
+            }
             Lost => return Ok(Decision::fail("lifecycle observation lost", true)),
             Exited { clean } => {
                 if current == Status::Stopping {
@@ -250,7 +299,12 @@ impl State {
                 self.open_turn = true;
                 self.early_report = None;
                 self.discard_turn_result = false;
+                ensure!(
+                    self.trust_since.is_none(),
+                    "turn began before the observed trust wait ended"
+                );
                 self.timing.first_work_at.get_or_insert(input.at);
+                self.startup_deadline = None;
                 if self.question {
                     Decision::note("turn while waiting")
                 } else {
@@ -361,7 +415,7 @@ impl State {
                 self.phase = Phase::Unknown;
                 Decision::note("handoff")
             }
-            Attached | Lost | Exited { .. } => unreachable!(),
+            Attached | Lost | Exited { .. } | TrustWait | TrustResume => unreachable!(),
         })
     }
 }
@@ -431,7 +485,10 @@ impl Store {
             params![
                 id,
                 channel.token,
-                serde_json::to_string(&State::new(interactive, intent, channel.loader.clone()))?
+                serde_json::to_string(&State {
+                    startup_deadline: interactive.then(|| execution.claimed_at.saturating_add(600)),
+                    ..State::new(interactive, intent, channel.loader.clone())
+                })?
             ],
         )?;
         tx.commit()?;
@@ -476,6 +533,7 @@ impl Store {
             next: state.next,
             timing: state.timing,
             question: state.question,
+            startup_deadline: state.startup_deadline,
             ..State::new(state.interactive, state.last_at, state.loader)
         };
         tx.execute(
@@ -491,6 +549,18 @@ impl Store {
             "outcome binding changed during handoff"
         );
         Ok(published)
+    }
+
+    /// Persisted startup budget. A recognized trust dialog suspends it until
+    /// explicitly observed to end; a generic terminal status cannot do so.
+    pub fn outcome_startup_deadline(&self, id: i64) -> Result<Option<i64>> {
+        Ok(load(&self.0, id)?.and_then(|(_, state)| {
+            if state.trust_since.is_some() {
+                None
+            } else {
+                state.startup_deadline
+            }
+        }))
     }
 
     pub fn outcome_timing(&self, id: i64) -> Result<Option<Timing>> {

@@ -1,0 +1,62 @@
+// Loaded explicitly on one scheduled invocation; the host prepends the exact #8 import.
+import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
+import { existsSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { setTimeout } from 'node:timers/promises';
+
+const root = dirname(fileURLToPath(import.meta.url));
+const { execution } = JSON.parse(readFileSync(join(root, 'scope.json'), 'utf8'));
+const key = Symbol.for(`pi-routines-observer:${root}`);
+const shared = (process as any)[key] ??= { next: 1 };
+const stopped = () => existsSync(join(root, 'finished'));
+
+function report(ctx: ExtensionContext, kind: string, extra = {}) {
+  if (stopped() || shared.next > 2048) return undefined;
+  const sequence = shared.next++;
+  const payload = JSON.stringify({
+    sequence, kind, execution, pid: process.pid,
+    session: ctx.sessionManager.getSessionId(), file: ctx.sessionManager.getSessionFile(),
+    cwd: ctx.cwd, ...extra,
+  });
+  if (Buffer.byteLength(payload) > 4096) return undefined;
+  const temp = join(root, `writing-${sequence}`);
+  writeFileSync(temp, payload, { flag: 'wx', mode: 0o600, flush: true });
+  renameSync(temp, join(root, `${sequence}.json`));
+  return sequence;
+}
+
+export default function (pi: ExtensionAPI) {
+  let turn = 0;
+  let moving = false;
+  pi.on('session_start', async (event, ctx) => {
+    const parent = ctx.sessionManager.getHeader()?.parentSession;
+    const sequence = report(ctx, 'attach', { reason: event.reason, previous: event.previousSessionFile, parent });
+    if (!sequence || event.reason !== 'resume' || !parent || parent !== event.previousSessionFile) return;
+    const deadline = Date.now() + 8_000;
+    while (!stopped() && !existsSync(join(root, `replacement-${sequence}`))) {
+      if (Date.now() >= deadline) { report(ctx, 'missed-replacement'); return; }
+      await setTimeout(20);
+    }
+  });
+  // The replacement gate runs before the #8 session hook; the seal runs before
+  // the observer's turn-end callback. These are separate evidence channels.
+  outcomes(pi);
+  pi.on('turn_start', (_event, ctx) => { report(ctx, 'turn-start', { turn: ++turn }); });
+  pi.on('turn_end', (event, ctx) => {
+    report(ctx, 'turn-end', {
+      turn, clean: event.message.role === 'assistant' && !['error', 'aborted'].includes(event.message.stopReason),
+    });
+  });
+  pi.on('tool_execution_end', (event, ctx) => {
+    if (event.toolName !== 'move_to_worktree' || event.isError) return;
+    moving = true;
+    report(ctx, 'move-requested', { target: event.result?.details?.path });
+  });
+  pi.on('agent_settled', (event, ctx) => { report(ctx, 'settled', { clean: !event.aborted, moving }); });
+  pi.on('ui_prompt_start', (_event, ctx) => { report(ctx, 'question'); });
+  pi.on('ui_prompt_end', (_event, ctx) => { report(ctx, 'resume'); });
+  pi.on('input', (event, ctx) => {
+    if (event.source === 'interactive') report(ctx, 'human-input');
+  });
+}

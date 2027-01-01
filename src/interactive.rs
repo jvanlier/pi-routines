@@ -1,5 +1,4 @@
-//! Local checks and one-shot grant state for a future Desktop adapter.
-//! This module cannot start work or communicate with a child.
+//! Interactive launch preflight, one-shot host authorization, and macOS adapter.
 
 use std::{
     ffi::OsStr,
@@ -12,10 +11,15 @@ use anyhow::{Context, Result, ensure};
 #[cfg(target_os = "macos")]
 pub mod desktop;
 #[cfg(target_os = "macos")]
+mod monitor;
+#[cfg(target_os = "macos")]
+pub mod runner;
+#[cfg(target_os = "macos")]
 pub mod wrapper;
 
+use crate::definition::Definition;
+#[cfg(any(target_os = "macos", test))]
 use crate::{
-    definition::Definition,
     scheduler::{Launch, prompt_digest},
     store::Store,
 };
@@ -23,6 +27,7 @@ use crate::{
 /// Ephemeral daemon state for the original Desktop create attempt. Never stash
 /// it in Core, a mounted directory, or reconstruct it from a stored intent.
 /// The reference is visible in Core and is not a credential.
+#[cfg(any(target_os = "macos", test))]
 pub struct PendingLaunch {
     execution: i64,
     reference: String,
@@ -30,6 +35,7 @@ pub struct PendingLaunch {
     prompt: String,
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl PendingLaunch {
     /// Call only from the scheduler's fresh launch callback after preflight.
     /// Drop on expiry, an uncertain create, or loss of the original peer.
@@ -58,8 +64,10 @@ impl PendingLaunch {
     /// peer and its exact terminal. Do not expose this as a reference-only RPC.
     /// Drop the pending request on a store error or failed reply. Neither is
     /// retryable, even if the child never launched PiVM.
-    pub fn redeem(&self, store: &mut Store, reference: &str) -> Result<Option<&str>> {
-        if reference != self.reference || !store.redeem_wrapper(self.execution, &self.digest)? {
+    fn redeem(&self, store: &mut Store, reference: &str, terminal: &str) -> Result<Option<&str>> {
+        if reference != self.reference
+            || !store.redeem_wrapper(self.execution, &self.digest, terminal)?
+        {
             return Ok(None);
         }
         Ok(Some(&self.prompt))

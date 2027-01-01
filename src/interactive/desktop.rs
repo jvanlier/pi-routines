@@ -18,13 +18,14 @@ use super::wrapper::{MODE, process_started, valid_reference};
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_REPLY: usize = 2 * 1024 * 1024;
 
+#[derive(Clone)]
 pub struct Desktop {
     app: PathBuf,
     core: PathBuf,
     generation: CoreGeneration,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct CoreGeneration {
     id: String,
     pid: i32,
@@ -48,6 +49,24 @@ pub struct Terminal {
     pub cwd: PathBuf,
     pub argv: Vec<String>,
     pub first_message: Option<String>,
+    pub status: Option<ProgramStatus>,
+}
+
+#[derive(Deserialize)]
+pub struct ProgramStatus {
+    pub state: String,
+    pub app: Option<String>,
+    pub kind: Option<String>,
+    pub msg: Option<String>,
+}
+
+impl ProgramStatus {
+    pub fn is_project_trust(&self) -> bool {
+        self.state == "blocked"
+            && self.app.as_deref() == Some("pi")
+            && self.kind.as_deref() == Some("permission")
+            && self.msg.as_deref() == Some("Trust project folder?")
+    }
 }
 
 impl Desktop {
@@ -74,6 +93,41 @@ impl Desktop {
         Ok(())
     }
 
+    /// Wait for command readiness. Launch the verified app bundle at most once,
+    /// only when no Herdr process is observed, using a non-activating open.
+    pub(super) fn ready(app: &Path, core: &Path, bundle: &Path) -> Result<Self> {
+        let bundle = bundle.canonicalize()?;
+        let app = app.canonicalize()?;
+        ensure!(
+            bundle.extension().is_some_and(|ext| ext == "app")
+                && app == bundle.join("Contents/MacOS/Herdr"),
+            "not the configured Herdr Desktop bundle"
+        );
+        await_ready(
+            || json_command(&app, &["ls"]).is_ok(),
+            herdr_running,
+            || {
+                ensure!(
+                    bounded_command(
+                        Path::new("/usr/bin/open"),
+                        &[
+                            "-g",
+                            "-j",
+                            "-a",
+                            bundle.to_str().context("unsupported bundle path")?
+                        ]
+                    )?
+                    .0
+                    .success(),
+                    "cannot start Desktop in background"
+                );
+                Ok(())
+            },
+            Duration::from_secs(30),
+        )?;
+        Self::new(&app, core)
+    }
+
     /// Use one coordinator for all creates. A failed create has ambiguous side
     /// effects; the caller must never retry it or release its pending grant.
     pub fn allocate(
@@ -82,6 +136,17 @@ impl Desktop {
         name: &str,
         cwd: &Path,
         argv: &[String; 3],
+    ) -> Result<Allocation> {
+        self.allocate_tracked(space, name, cwd, argv, || {})
+    }
+
+    pub(super) fn allocate_tracked(
+        &mut self,
+        space: &str,
+        name: &str,
+        cwd: &Path,
+        argv: &[String; 3],
+        creating: impl FnOnce(),
     ) -> Result<Allocation> {
         ensure!(
             Path::new(&argv[0]).is_absolute() && argv[1] == MODE && valid_reference(&argv[2]),
@@ -127,6 +192,7 @@ impl Desktop {
             ),
         };
         self.verify_generation()?;
+        creating();
         let response = self.app_json(&["do", command, &request.to_string()])?;
         let result: Allocation =
             serde_json::from_value(response).context("unsupported Desktop create reply")?;
@@ -190,7 +256,50 @@ impl CoreGeneration {
     }
 }
 
+fn await_ready(
+    mut probe: impl FnMut() -> bool,
+    running: impl FnOnce() -> Result<bool>,
+    open: impl FnOnce() -> Result<()>,
+    limit: Duration,
+) -> Result<()> {
+    if probe() {
+        return Ok(());
+    }
+    if !running()? {
+        open()?;
+    }
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
+        if probe() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+    anyhow::bail!("Desktop did not become ready")
+}
+
+fn herdr_running() -> Result<bool> {
+    // Match the exact app process name; an inconclusive check never opens it.
+    match bounded_command(Path::new("/usr/bin/pgrep"), &["-x", "Herdr"])?
+        .0
+        .code()
+    {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => anyhow::bail!("cannot determine whether Desktop is running"),
+    }
+}
+
 fn json_command(binary: &Path, args: &[&str]) -> Result<Value> {
+    let (status, bytes) = bounded_command(binary, args)?;
+    ensure!(status.success(), "local Herdr command failed");
+    serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid local Herdr response"))
+}
+
+pub(super) fn bounded_command(
+    binary: &Path,
+    args: &[&str],
+) -> Result<(std::process::ExitStatus, Vec<u8>)> {
     let mut child = Command::new(binary)
         .args(args)
         .stdin(Stdio::null())
@@ -230,15 +339,13 @@ fn json_command(binary: &Path, args: &[&str]) -> Result<Value> {
                     Err(error) => return Err(error).context("cannot read local Herdr result"),
                 }
             }
-            if let Some(status) = child.try_wait()? {
-                ensure!(status.success(), "local Herdr command failed");
-                if eof {
-                    break;
-                }
+            if let Some(status) = child.try_wait()?
+                && eof
+            {
+                return Ok((status, bytes));
             }
             thread::sleep(Duration::from_millis(10));
         }
-        serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid local Herdr response"))
     })();
     if result.is_err() {
         // This is the CLI command we spawned, never the Desktop/Core service or
@@ -275,9 +382,64 @@ impl Terminal {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::{cell::Cell, fs, os::unix::fs::PermissionsExt};
 
     use super::*;
+
+    #[test]
+    fn cold_start_opens_once_and_never_opens_when_already_running() {
+        let probes = Cell::new(0);
+        let opens = Cell::new(0);
+        await_ready(
+            || {
+                probes.set(probes.get() + 1);
+                probes.get() == 3
+            },
+            || Ok(false),
+            || {
+                opens.set(opens.get() + 1);
+                Ok(())
+            },
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert_eq!(opens.get(), 1);
+        assert!(
+            await_ready(
+                || false,
+                || Ok(true),
+                || panic!("must not reopen Desktop"),
+                Duration::ZERO
+            )
+            .is_err()
+        );
+        assert!(
+            await_ready(
+                || false,
+                || anyhow::bail!("unknown process state"),
+                || panic!("must not open on uncertainty"),
+                Duration::ZERO
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn only_a_visible_typed_trust_record_counts_as_trust() {
+        for (msg, kind, expected) in [
+            ("Trust project folder?", "permission", true),
+            ("Approve action?", "permission", false),
+            ("Trust project folder?", "question", false),
+        ] {
+            let status = ProgramStatus {
+                state: "blocked".into(),
+                app: Some("pi".into()),
+                kind: Some(kind.into()),
+                msg: Some(msg.into()),
+            };
+            assert_eq!(status.is_project_trust(), expected);
+        }
+    }
 
     #[test]
     fn creates_one_local_first_tab_then_requires_its_exact_local_space() {
@@ -292,6 +454,7 @@ case "$1" in
     server) printf '{"core":{"id":"%s"},"pid":%s}\n' "$(/bin/cat generation)" "$PPID" ;;
     ls) /bin/cat spaces.json ;;
     do) printf '%s\n' "$2" > verb; printf '%s\n' "$3" > request.json
+        test ! -f lose-reply || exit 1
         printf '%s\n' '{"space":"space-a","tab":"tab-b","terminal":"t1"}' ;;
     *) exit 2 ;;
 esac
@@ -344,6 +507,16 @@ esac
             );
             assert!(!cwd.join("verb").exists());
         }
+        fs::write(&listing, "[]").unwrap();
+        fs::write(cwd.join("lose-reply"), "").unwrap();
+        let attempted = Cell::new(0);
+        let error = desktop.allocate_tracked("Fixture", "test:lost #3", &cwd, &argv, || {
+            attempted.set(attempted.get() + 1)
+        });
+        assert!(error.is_err());
+        assert_eq!(attempted.get(), 1);
+        assert_eq!(fs::read_to_string(cwd.join("verb")).unwrap(), "space.new\n");
+        fs::remove_file(cwd.join("verb")).unwrap();
         fs::write(cwd.join("generation"), "replacement").unwrap();
         assert_eq!(
             desktop.verify_generation().unwrap_err().to_string(),

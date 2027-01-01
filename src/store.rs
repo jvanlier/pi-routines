@@ -188,6 +188,7 @@ impl Status {
         matches!(
             (self, next),
             (Starting | Waiting, Working)
+                | (Waiting, Starting)
                 | (Starting | Working, Waiting)
                 | (Starting | Working | Waiting, Stopping)
                 | (Starting | Working | Waiting | Stopping, Failed)
@@ -614,13 +615,14 @@ impl Store {
 
     /// Consume the wrapper's only grant before releasing any prompt data. A
     /// successful commit is not evidence that the reply, exec or Pi intake ran.
-    pub(crate) fn redeem_wrapper(&mut self, id: i64, digest: &str) -> Result<bool> {
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn redeem_wrapper(&mut self, id: i64, digest: &str, terminal: &str) -> Result<bool> {
         let tx = self.0.transaction_with_behavior(Immediate)?;
         let updated = tx.execute(
             "UPDATE executions SET wrapper_redeemed = 1
              WHERE id = ?1 AND status = ?2 AND intent_at IS NOT NULL
-             AND prompt_digest = ?3 AND wrapper_redeemed = 0",
-            params![id, Status::Starting as u8, digest],
+             AND prompt_digest = ?3 AND terminal_ref = ?4 AND wrapper_redeemed = 0",
+            params![id, Status::Starting as u8, digest, terminal],
         )?;
         tx.commit()?;
         Ok(updated == 1)
@@ -633,6 +635,36 @@ impl Store {
     pub fn record(&mut self, id: i64, evidence: Evidence<'_>) -> Result<()> {
         let tx = self.0.transaction_with_behavior(Immediate)?;
         Self::stage_record(&tx, id, evidence)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Host adapter evidence, with sequence allocated in the same transaction.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn record_next(
+        &mut self,
+        id: i64,
+        at: i64,
+        kind: EventKind<'_>,
+        detail: &str,
+    ) -> Result<()> {
+        let tx = self.0.transaction_with_behavior(Immediate)?;
+        let sequence = tx.query_row(
+            "SELECT COALESCE(MAX(sequence), 0) + 1 FROM events WHERE execution = ?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        Self::stage_record(
+            &tx,
+            id,
+            Evidence {
+                sequence,
+                turn: None,
+                at,
+                kind,
+                detail,
+            },
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -686,6 +718,7 @@ impl Store {
                     params![id, to as u8, unresolved, (!to.active()).then_some(at)],
                 )?;
                 let label = match (to, unresolved) {
+                    (Status::Starting, _) => "starting",
                     (Status::Working, _) => "working",
                     (Status::Waiting, _) => "waiting",
                     (Status::Stopping, _) => "stopping",
@@ -706,7 +739,7 @@ impl Store {
                 let (label, sql) = match kind {
                     EventKind::Terminal(_) => (
                         "terminal",
-                        "UPDATE executions SET terminal_ref = ?2 WHERE id = ?1",
+                        "UPDATE executions SET terminal_ref = ?2 WHERE id = ?1 AND (terminal_ref IS NULL OR terminal_ref = ?2)",
                     ),
                     EventKind::Process(_) => (
                         "process",
@@ -717,7 +750,9 @@ impl Store {
                         "UPDATE executions SET session_ref = ?2 WHERE id = ?1",
                     ),
                 };
-                tx.execute(sql, params![id, reference])?;
+                if tx.execute(sql, params![id, reference])? != 1 {
+                    return Err(Error::InvalidTransition);
+                }
                 (label, Some(reference))
             }
             EventKind::Resolution { .. } => return Err(Error::InvalidTransition),

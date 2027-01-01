@@ -56,7 +56,28 @@ fn wrapper_fixture(db: &Path) -> (Store, PendingLaunch) {
 
 // Model the child receiving a full grant, then execing. Do not start a process.
 fn fake_exec(pending: &PendingLaunch, store: &mut Store, reference: &str) -> Option<String> {
-    pending.redeem(store, reference).unwrap().map(str::to_owned)
+    pending
+        .redeem(store, reference, "t1")
+        .unwrap()
+        .map(str::to_owned)
+}
+
+fn terminal_ref(
+    store: &mut Store,
+    pending: &PendingLaunch,
+    terminal: &str,
+    sequence: i64,
+) -> Result<(), store::Error> {
+    store.record(
+        pending.execution,
+        Evidence {
+            sequence,
+            turn: None,
+            at: 20,
+            kind: EventKind::Terminal(terminal),
+            detail: "synthetic Core terminal",
+        },
+    )
 }
 
 #[test]
@@ -72,6 +93,15 @@ fn wrapper_race_allows_only_one_exact_prompt_even_after_database_reopen() {
         store
             .authorize_launch(pending.execution, &pending.digest, 20)
             .unwrap()
+    );
+    assert!(fake_exec(&pending, &mut store, reference).is_none()); // No terminal.
+    terminal_ref(&mut store, &pending, "t1", 1).unwrap();
+    assert!(terminal_ref(&mut store, &pending, "t2", 2).is_err());
+    assert!(
+        pending
+            .redeem(&mut store, reference, "t2")
+            .unwrap()
+            .is_none()
     );
     assert!(fake_exec(&pending, &mut store, "wrong reference").is_none());
     drop(store);
@@ -104,6 +134,7 @@ fn failed_commit_releases_no_data() {
             .authorize_launch(pending.execution, &pending.digest, 20)
             .unwrap()
     );
+    terminal_ref(&mut store, &pending, "t1", 1).unwrap();
     let conn = Connection::open(&db).unwrap();
     conn.execute_batch(
         "CREATE TABLE fixture_failure (
@@ -112,7 +143,11 @@ fn failed_commit_releases_no_data() {
         BEGIN INSERT INTO fixture_failure VALUES (-1); END;",
     )
     .unwrap();
-    assert!(pending.redeem(&mut store, pending.reference()).is_err());
+    assert!(
+        pending
+            .redeem(&mut store, pending.reference(), "t1")
+            .is_err()
+    );
     let redeemed: bool = conn
         .query_row("SELECT wrapper_redeemed FROM executions", [], |row| {
             row.get(0)
@@ -173,7 +208,17 @@ fn core_identity_change_closes_the_socket_without_releasing_data() {
     .unwrap();
     let pivm = outside.path().canonicalize().unwrap().join("pivm");
     fs::write(&pivm, "not an executable").unwrap();
-    let rendezvous = Rendezvous::bind(&pending, fixture.path()).unwrap();
+    let rendezvous = Rendezvous::fixture(
+        &pending,
+        &[fixture.path().into()],
+        FixtureRecipe {
+            cwd: cwd.clone(),
+            pivm,
+            extensions: vec![],
+            disable_resources: true,
+        },
+    )
+    .unwrap();
     let argv = rendezvous.argv(&pending).unwrap();
     let socket = Path::new("/private/tmp")
         .join(format!("pr-{}", pending.reference()))
@@ -188,20 +233,12 @@ fn core_identity_change_closes_the_socket_without_releasing_data() {
         cwd: cwd.clone(),
         argv: argv.to_vec(),
         first_message: None,
+        status: None,
     };
     let error = rendezvous
-        .release_with(
-            &pending,
-            &mut store,
-            &terminal(1),
-            FixtureRecipe {
-                cwd: cwd.clone(),
-                pivm,
-                extensions: vec![],
-            },
-            || Ok(terminal(2)),
-        )
-        .unwrap_err();
+        .release_with(&pending, &mut store, &terminal(1), || Ok(terminal(2)))
+        .err()
+        .unwrap();
     assert_eq!(error.to_string(), "terminal changed before release");
     assert_eq!(peer.read(&mut [0]).unwrap(), 0);
     assert!(UnixStream::connect(socket).is_err());
@@ -217,9 +254,10 @@ fn lost_reply_does_not_restore_grant() {
             .authorize_launch(pending.execution, &pending.digest, 20)
             .unwrap()
     );
+    terminal_ref(&mut store, &pending, "t1", 1).unwrap();
     assert!(
         pending
-            .redeem(&mut store, pending.reference())
+            .redeem(&mut store, pending.reference(), "t1")
             .unwrap()
             .is_some()
     );
@@ -228,7 +266,7 @@ fn lost_reply_does_not_restore_grant() {
     assert!(fake_exec(&pending, &mut store, pending.reference()).is_none());
     let run = store.execution(pending.execution).unwrap().unwrap();
     assert_eq!(run.status, Status::Starting);
-    assert!(run.terminal_ref.is_none());
+    assert_eq!(run.terminal_ref.as_deref(), Some("t1"));
 }
 
 #[test]
@@ -246,12 +284,13 @@ fn wrapper_refuses_a_mismatched_digest_and_stopped_assignment() {
                 .authorize_launch(pending.execution, digest, 20)
                 .unwrap()
         );
+        terminal_ref(&mut store, &pending, "t1", 1).unwrap();
         if stopping {
             store
                 .record(
                     pending.execution,
                     Evidence {
-                        sequence: 1,
+                        sequence: 2,
                         turn: None,
                         at: 21,
                         detail: "synthetic cancellation",

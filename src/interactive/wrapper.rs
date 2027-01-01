@@ -32,16 +32,46 @@ pub const MODE: &str = "__desktop-wrapper";
 
 /// The approved interactive route is limited to disposable fixtures. Do not
 /// generalize its invocation-only approval to arbitrary routine checkouts.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct FixtureRecipe {
     pub cwd: PathBuf,
     pub pivm: PathBuf,
     pub extensions: Vec<PathBuf>,
+    pub disable_resources: bool,
 }
 
-impl FixtureRecipe {
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Recipe {
+    pub(super) cwd: PathBuf,
+    pub(super) pivm: PathBuf,
+    pub(super) extensions: Vec<PathBuf>,
+    pub(super) disable_resources: bool,
+    pub(super) fixture: bool,
+}
+
+impl Recipe {
     fn validate(&self) -> Result<()> {
+        ensure!(
+            self.cwd.canonicalize().ok().as_ref() == Some(&self.cwd) && self.cwd.is_dir(),
+            "wrapper cwd is no longer canonical"
+        );
+        if self.fixture {
+            self.validate_fixture()?;
+        }
+        ensure!(
+            self.pivm.file_name().is_some_and(|name| name == "pivm")
+                && self.pivm.canonicalize().ok().as_ref() == Some(&self.pivm)
+                && self.pivm.is_file(),
+            "wrapper requires a pinned PiVM executable"
+        );
+        ensure!(
+            self.extensions.iter().all(|path| path.is_absolute()),
+            "wrapper extension paths must be absolute"
+        );
+        Ok(())
+    }
+
+    fn validate_fixture(&self) -> Result<()> {
         let root = self.cwd.parent().context("missing fixture mount")?;
         let suffix = root
             .file_name()
@@ -66,17 +96,6 @@ impl FixtureRecipe {
                     .starts_with(&format!("Synthetic Desktop fixture {suffix}.")),
             "missing synthetic fixture marker"
         );
-        ensure!(
-            self.pivm.is_absolute()
-                && self.pivm.file_name().is_some_and(|name| name == "pivm")
-                && self.pivm.canonicalize().ok().as_ref() == Some(&self.pivm)
-                && self.pivm.is_file(),
-            "wrapper requires a pinned PiVM executable"
-        );
-        ensure!(
-            self.extensions.iter().all(|path| path.is_absolute()),
-            "wrapper extension paths must be absolute"
-        );
         Ok(())
     }
 }
@@ -84,7 +103,7 @@ impl FixtureRecipe {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Grant<'a> {
-    recipe: FixtureRecipe,
+    recipe: Recipe,
     prompt: std::borrow::Cow<'a, str>,
 }
 
@@ -92,20 +111,59 @@ pub struct Rendezvous {
     dir: PathBuf,
     listener: UnixListener,
     binary: PathBuf,
-    mount: PathBuf,
+    cwd: PathBuf,
+    encoded: Vec<u8>,
     deadline: Instant,
 }
 
 impl Rendezvous {
-    /// `mount` must be the verified PiVM mount root (not necessarily cwd). All
-    /// guest mounts must exclude the host state and rendezvous directory.
-    pub fn bind(pending: &PendingLaunch, mount: &Path) -> Result<Self> {
+    /// The fixture operator supplies verified covers for every guest mount.
+    pub fn fixture(
+        pending: &PendingLaunch,
+        mounts: &[PathBuf],
+        fixture: FixtureRecipe,
+    ) -> Result<Self> {
+        Self::bind(
+            pending,
+            mounts,
+            Recipe {
+                cwd: fixture.cwd,
+                pivm: fixture.pivm,
+                extensions: fixture.extensions,
+                disable_resources: fixture.disable_resources,
+                fixture: true,
+            },
+        )
+    }
+
+    pub(super) fn bind(
+        pending: &PendingLaunch,
+        mounts: &[PathBuf],
+        recipe: Recipe,
+    ) -> Result<Self> {
+        recipe.validate()?;
         validate_prompt(&pending.prompt)?;
         let dir = directory(pending.reference())?;
-        let mount = mount.canonicalize()?;
         ensure!(
-            !dir.starts_with(&mount),
-            "host rendezvous would be in a guest mount"
+            !mounts.is_empty(),
+            "verified guest mount coverage is missing"
+        );
+        for mount in mounts {
+            let mount = mount.canonicalize()?;
+            ensure!(
+                !dir.starts_with(&mount) && !mount.starts_with(&dir),
+                "host rendezvous would be in a guest mount"
+            );
+        }
+        let cwd = recipe.cwd.clone();
+        // Bound the encoded payload before creating a terminal, not after open.
+        let encoded = serde_json::to_vec(&Grant {
+            recipe,
+            prompt: (&pending.prompt[..]).into(),
+        })?;
+        ensure!(
+            encoded.len() <= MAX_FRAME,
+            "wrapper grant exceeds its size limit"
         );
         let binary = env::current_exe()?.canonicalize()?;
         fs::DirBuilder::new()
@@ -123,7 +181,8 @@ impl Rendezvous {
             dir,
             listener,
             binary,
-            mount,
+            cwd,
+            encoded,
             deadline: Instant::now() + WAIT,
         };
         rendezvous.listener.set_nonblocking(true)?;
@@ -131,6 +190,7 @@ impl Rendezvous {
     }
 
     pub fn argv(&self, pending: &PendingLaunch) -> Result<[String; 3]> {
+        ensure!(Instant::now() < self.deadline, "wrapper rendezvous expired");
         ensure!(
             self.dir == directory(pending.reference())?,
             "rendezvous reference mismatch"
@@ -154,9 +214,8 @@ impl Rendezvous {
         store: &mut Store,
         desktop: &Desktop,
         terminal: &Terminal,
-        recipe: FixtureRecipe,
-    ) -> Result<()> {
-        self.release_with(pending, store, terminal, recipe, || {
+    ) -> Result<WrapperProcess> {
+        self.release_with(pending, store, terminal, || {
             desktop.terminal(&terminal.address)
         })
     }
@@ -166,17 +225,11 @@ impl Rendezvous {
         pending: &PendingLaunch,
         store: &mut Store,
         terminal: &Terminal,
-        recipe: FixtureRecipe,
         lookup: impl FnOnce() -> Result<Terminal>,
-    ) -> Result<()> {
-        recipe.validate()?;
-        ensure!(
-            recipe.cwd.parent() == Some(&self.mount),
-            "fixture mount does not match the rendezvous"
-        );
+    ) -> Result<WrapperProcess> {
         let argv = self.argv(pending)?;
         ensure!(
-            !terminal.keep && terminal.matches_wrapper(&recipe.cwd, &argv),
+            !terminal.keep && terminal.matches_wrapper(&self.cwd, &argv),
             "terminal is not the expected non-recovering wrapper"
         );
         let assignment = store
@@ -187,7 +240,7 @@ impl Rendezvous {
             "exact terminal is not recorded on the assignment"
         );
         let leader = process(terminal.pid)?;
-        let mut candidate = loop {
+        let (mut candidate, pid, peer_at_connect) = loop {
             ensure!(
                 Instant::now() < self.deadline,
                 "wrapper did not authenticate before its deadline"
@@ -199,7 +252,7 @@ impl Rendezvous {
                         && peer.binary == self.binary
                         && (pid == terminal.pid || peer.parent == terminal.pid)
                     {
-                        break socket;
+                        break (socket, pid, peer);
                     }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -217,33 +270,26 @@ impl Rendezvous {
             observed.pid == terminal.pid
                 && observed.created_ms == terminal.created_ms
                 && !observed.keep
-                && observed.matches_wrapper(&recipe.cwd, &argv)
+                && observed.matches_wrapper(&self.cwd, &argv)
                 && process(terminal.pid)? == leader,
             "terminal changed before release"
         );
-        candidate.set_write_timeout(Some(Duration::from_secs(2)))?;
-        // Bound and serialize before consuming the grant. These bytes remain
-        // only in host memory until the committed SQLite update succeeds.
-        validate_prompt(&pending.prompt)?;
-        let encoded = serde_json::to_vec(&Grant {
-            recipe,
-            prompt: (&pending.prompt[..]).into(),
-        })?;
         ensure!(
-            encoded.len() <= MAX_FRAME,
-            "wrapper grant exceeds its size limit"
+            process(pid)? == peer_at_connect && process_cwd(pid)? == self.cwd,
+            "wrapper peer changed or started in the wrong directory"
         );
+        prepare_reply(&candidate)?;
         ensure!(
-            pending.redeem(store, &argv[2])?.is_some(),
+            pending
+                .redeem(store, &argv[2], &terminal.address)?
+                .is_some(),
             "wrapper grant denied"
         );
-        candidate
-            .write_all(&(encoded.len() as u32).to_be_bytes())
-            .context("wrapper reply failed")?;
-        candidate
-            .write_all(&encoded)
-            .context("wrapper reply failed")?;
-        Ok(())
+        write_reply(&mut candidate, &self.encoded)?;
+        Ok(WrapperProcess {
+            pid,
+            started: peer_at_connect.started,
+        })
     }
 }
 
@@ -302,30 +348,97 @@ pub fn run(reference: &str) -> Result<()> {
 
     let recipe = &grant.recipe;
     let mut command = Command::new(&recipe.pivm);
-    command
-        .current_dir(&recipe.cwd)
-        .args(["--no-handoffs", "--approve"]);
+    command.current_dir(&recipe.cwd).args(recipe.options());
     // Keep host/guest integration scoped to the observer and disallow native
     // resume metadata even though keep was disabled before releasing the prompt.
     command
         .env_remove("HERDR_ENV")
         .env_remove("HERDR_PANE_ID")
         .env_remove("HERDR_SOCKET_PATH");
-    command.args([
-        "--no-extensions",
-        "--no-mcp",
-        "--no-skills",
-        "--no-prompt-templates",
-        "--no-context-files",
-        "--tools",
-        "move_to_worktree,routine_result",
-    ]);
     for path in &recipe.extensions {
         command.arg("-e").arg(path);
     }
     command.arg("--").arg(grant.prompt.as_ref());
     let _ = command.exec();
     anyhow::bail!("PiVM exec failed after wrapper redemption")
+}
+
+impl Recipe {
+    fn options(&self) -> Vec<&'static str> {
+        let mut args = vec!["--no-handoffs"];
+        if self.fixture {
+            args.extend([
+                "--approve",
+                "--no-extensions",
+                "--no-mcp",
+                "--no-skills",
+                "--no-prompt-templates",
+                "--no-context-files",
+                "--tools",
+                "move_to_worktree,routine_result",
+            ]);
+        }
+        if self.disable_resources {
+            args.extend(["--enable", "none"]);
+        }
+        args
+    }
+}
+
+fn prepare_reply(socket: &UnixStream) -> Result<()> {
+    // macOS may inherit O_NONBLOCK from the listener on accept. A timeout
+    // alone does not make a nonblocking socket wait for a delayed reader.
+    socket.set_nonblocking(false)?;
+    socket.set_write_timeout(Some(Duration::from_secs(2)))?;
+    Ok(())
+}
+
+fn write_reply(socket: &mut UnixStream, encoded: &[u8]) -> Result<()> {
+    socket
+        .write_all(&(encoded.len() as u32).to_be_bytes())
+        .context("wrapper reply failed")?;
+    socket.write_all(encoded).context("wrapper reply failed")
+}
+
+pub struct WrapperProcess {
+    pub(crate) pid: i32,
+    pub(crate) started: (u64, u64),
+}
+
+impl WrapperProcess {
+    pub(crate) fn is_original(&self) -> bool {
+        process_started(self.pid).is_ok_and(|started| started == self.started)
+    }
+}
+
+fn process_cwd(pid: i32) -> Result<PathBuf> {
+    use std::{ffi::CStr, os::unix::ffi::OsStrExt};
+    let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::uninit();
+    let len = size_of::<libc::proc_vnodepathinfo>() as i32;
+    // SAFETY: proc_pidinfo receives a writable buffer of the requested size.
+    let actual = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            len,
+        )
+    };
+    ensure!(actual == len, "cannot verify wrapper cwd");
+    // SAFETY: the kernel filled the entire struct.
+    let info = unsafe { info.assume_init() };
+    let bytes: Vec<u8> = info
+        .pvi_cdir
+        .vip_path
+        .into_iter()
+        .flatten()
+        .map(|byte| byte as u8)
+        .collect();
+    let cwd = CStr::from_bytes_until_nul(&bytes).context("invalid wrapper cwd")?;
+    let cwd = Path::new(std::ffi::OsStr::from_bytes(cwd.to_bytes()));
+    ensure!(cwd.is_absolute(), "wrapper cwd is not absolute");
+    Ok(cwd.canonicalize()?)
 }
 
 fn validate_prompt(prompt: &str) -> Result<()> {
@@ -417,4 +530,104 @@ fn process(pid: i32) -> Result<Process> {
         started: (info.pbi_start_tvsec, info.pbi_start_tvusec),
         binary,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delayed_reader_receives_a_large_frame_from_an_inherited_nonblocking_socket() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("listener");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut reader = UnixStream::connect(&path).unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let (mut accepted, _) = listener.accept().unwrap();
+        accepted.set_nonblocking(true).unwrap(); // Model Apple accept inheritance even on other kernels.
+        let small: libc::c_int = 4096;
+        // SAFETY: accepted owns the fd and small is a live integer option value.
+        let code = unsafe {
+            libc::setsockopt(
+                accepted.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&small as *const libc::c_int).cast(),
+                size_of_val(&small) as libc::socklen_t,
+            )
+        };
+        assert_eq!(code, 0);
+        let payload = vec![b'x'; MAX_FRAME - 1];
+        prepare_reply(&accepted).unwrap();
+        thread::scope(|scope| {
+            let receiver = scope.spawn(|| {
+                thread::sleep(Duration::from_millis(100));
+                let mut header = [0; 4];
+                reader.read_exact(&mut header).unwrap();
+                let mut data = vec![0; u32::from_be_bytes(header) as usize];
+                reader.read_exact(&mut data).unwrap();
+                data
+            });
+            write_reply(&mut accepted, &payload).unwrap();
+            assert_eq!(receiver.join().unwrap(), payload);
+        });
+    }
+
+    #[test]
+    fn mount_overlap_and_escaped_frame_bound_fail_before_binding() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().canonicalize().unwrap();
+        let pivm = cwd.join("pivm");
+        fs::write(&pivm, "not an executable").unwrap();
+        let recipe = || Recipe {
+            cwd: cwd.clone(),
+            pivm: pivm.clone(),
+            extensions: vec![],
+            disable_resources: false,
+            fixture: false,
+        };
+        let mut pending = PendingLaunch {
+            execution: 1,
+            reference: "31".repeat(16),
+            digest: "synthetic".into(),
+            prompt: "synthetic".into(),
+        };
+        assert_eq!(
+            Rendezvous::bind(&pending, &[PathBuf::from("/private/tmp")], recipe())
+                .err()
+                .unwrap()
+                .to_string(),
+            "host rendezvous would be in a guest mount"
+        );
+        pending.prompt = "\x01".repeat(32 * 1024);
+        assert_eq!(
+            Rendezvous::bind(&pending, std::slice::from_ref(&cwd), recipe())
+                .err()
+                .unwrap()
+                .to_string(),
+            "wrapper grant exceeds its size limit"
+        );
+        assert!(!directory(pending.reference()).unwrap().exists());
+    }
+
+    #[test]
+    fn production_options_preserve_explicit_none_without_deciding_trust() {
+        let mut recipe = Recipe {
+            cwd: PathBuf::new(),
+            pivm: PathBuf::new(),
+            extensions: vec![],
+            disable_resources: true,
+            fixture: false,
+        };
+        assert_eq!(recipe.options(), ["--no-handoffs", "--enable", "none"]);
+        recipe.disable_resources = false;
+        assert_eq!(recipe.options(), ["--no-handoffs"]);
+        assert_eq!(
+            process_cwd(std::process::id() as i32).unwrap(),
+            env::current_dir().unwrap().canonicalize().unwrap()
+        );
+    }
 }

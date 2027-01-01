@@ -211,7 +211,17 @@ mod mac {
                 definition: &definition,
                 prompt: &prompt,
             })?;
-            let rendezvous = Rendezvous::bind(&pending, &fixture)?;
+            let home = PathBuf::from(env::var_os("HOME").context("fixture home unavailable")?);
+            let rendezvous = Rendezvous::fixture(
+                &pending,
+                &[fixture.clone(), home],
+                FixtureRecipe {
+                    cwd: cwd.clone(),
+                    pivm: pivm.clone(),
+                    extensions: vec![observer.join("observe.ts"), worktree_extension.clone()],
+                    disable_resources: check.disable_optional_resources(),
+                },
+            )?;
             let argv = rendezvous.argv(&pending)?;
             let allocation = desktop.allocate(
                 check.space(),
@@ -277,17 +287,7 @@ mod mac {
                     detail: "original Core terminal leader",
                 },
             )?;
-            rendezvous.release(
-                &work.pending,
-                &mut store,
-                &desktop,
-                &kept_off,
-                FixtureRecipe {
-                    cwd: cwd.clone(),
-                    pivm: pivm.clone(),
-                    extensions: vec![work.observer.join("observe.ts"), worktree_extension.clone()],
-                },
-            )?;
+            rendezvous.release(&work.pending, &mut store, &desktop, &kept_off)?;
         }
         eprintln!("Two one-shot grants released; monitoring only scoped fixture records.");
         let deadline = Instant::now() + Duration::from_secs(240);
