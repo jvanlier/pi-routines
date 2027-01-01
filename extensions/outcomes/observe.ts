@@ -32,10 +32,14 @@ export default function (pi: ExtensionAPI) {
   pi.on('session_start', async (event, ctx) => {
     const parent = ctx.sessionManager.getHeader()?.parentSession;
     const sequence = report(ctx, 'attach', { reason: event.reason, previous: event.previousSessionFile, parent });
-    if (!sequence || event.reason !== 'resume' || !parent || parent !== event.previousSessionFile) return;
-    const deadline = Date.now() + 8_000;
-    while (!stopped() && !existsSync(join(root, `replacement-${sequence}`))) {
-      if (Date.now() >= deadline) { report(ctx, 'missed-replacement'); return; }
+    if (!sequence) return;
+    const initial = event.reason === 'startup';
+    const moving = event.reason === 'resume' && parent && parent === event.previousSessionFile;
+    if (!initial && !moving) return;
+    const marker = join(root, `${initial ? 'attached' : 'replacement'}-${sequence}`);
+    const deadline = Date.now() + 12_000;
+    while (!stopped() && !existsSync(marker)) {
+      if (Date.now() >= deadline) { report(ctx, 'missed-attachment'); return; }
       await setTimeout(20);
     }
   });

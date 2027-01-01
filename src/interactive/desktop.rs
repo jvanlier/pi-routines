@@ -98,13 +98,14 @@ impl Desktop {
     pub(super) fn ready(app: &Path, core: &Path, bundle: &Path) -> Result<Self> {
         let bundle = bundle.canonicalize()?;
         let app = app.canonicalize()?;
+        let core = core.canonicalize()?;
         ensure!(
             bundle.extension().is_some_and(|ext| ext == "app")
                 && app == bundle.join("Contents/MacOS/Herdr"),
             "not the configured Herdr Desktop bundle"
         );
         await_ready(
-            || json_command(&app, &["ls"]).is_ok(),
+            || json_command(&app, &["ls"]).is_ok() && CoreGeneration::observe(&core).is_ok(),
             herdr_running,
             || {
                 ensure!(
@@ -125,7 +126,7 @@ impl Desktop {
             },
             Duration::from_secs(30),
         )?;
-        Self::new(&app, core)
+        Self::new(&app, &core)
     }
 
     /// Use one coordinator for all creates. A failed create has ambiguous side

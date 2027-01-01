@@ -446,9 +446,8 @@ impl Monitor {
         });
         self.move_target = None;
         self.attached = false;
-        if moved {
-            self.mark(&format!("replacement-{}", frame.sequence))?;
-        }
+        let marker = if moved { "replacement" } else { "attached" };
+        self.mark(&format!("{marker}-{}", frame.sequence))?;
         Ok(())
     }
 
