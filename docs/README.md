@@ -14,6 +14,6 @@ A routine schedules one PiVM session. The agent and its skills own the steps wit
 8. [Decision records](decisions.md) — rationale and scope cuts.
 9. [Implementation plan](plan.md) — dependencies, integration probes and acceptance tests.
 
-Experiment: [Herdr Desktop launch and continuity](experiments/desktop.md) (warm launch, cold Desktop reattachment and PiVM handoffs observed; prompt recovery unverified).
+Experiment: [Herdr Desktop launch and continuity](experiments/desktop.md) (warm launch, cold Desktop with warm Core, synthetic tab retention and PiVM handoffs observed).
 
 No hosted availability: the Mac cannot run or notify while off. No workflow dependencies, historical backfill engine, automatic worktree management, global queue, web UI or remote notification service in the initial scope.
