@@ -215,7 +215,10 @@ fn core_identity_change_closes_the_socket_without_releasing_data() {
             cwd: cwd.clone(),
             pivm,
             extensions: vec![],
-            disable_resources: true,
+            selectors: Selectors {
+                slot: None,
+                enable: Some(vec!["none".into()]),
+            },
         },
     )
     .unwrap();
@@ -322,13 +325,16 @@ fn resolves_home_relative_paths_to_the_requested_directory() {
         let checked = preflight(&definition, Some(home.path()), None).unwrap();
         assert_eq!(checked.cwd(), fs::canonicalize(&main).unwrap());
         assert_eq!(checked.space(), "Fixture Space");
-        assert!(checked.disable_optional_resources());
+        assert_eq!(
+            checked.selectors().enable.as_deref(),
+            Some(["none".to_owned()].as_slice())
+        );
     }
 
     let definition = fixture("~", "");
     let checked = preflight(&definition, Some(home.path()), None).unwrap();
     assert_eq!(checked.cwd(), fs::canonicalize(home.path()).unwrap());
-    assert!(!checked.disable_optional_resources());
+    assert!(checked.selectors().enable.is_none());
 }
 
 #[test]
@@ -351,24 +357,43 @@ fn rejects_unusable_paths_and_space() {
 }
 
 #[test]
-fn fails_closed_on_unverified_selectors_and_inherited_resource_overrides() {
+fn validates_selector_syntax_and_rejects_inherited_resource_overrides() {
     let home = tempfile::tempdir().unwrap();
-    let slot = fixture("~", "slot = 'named'");
-    let error = preflight(&slot, Some(home.path()), None).unwrap_err();
-    assert!(error.to_string().starts_with("slot:"));
+    let authored = fixture("~", "slot = 'strong'\nenable = ['browser', 'web']");
+    let checked = preflight(&authored, Some(home.path()), None).unwrap();
+    assert_eq!(checked.selectors().slot.as_deref(), Some("strong"));
+    assert_eq!(checked.selectors().enable, authored.enable);
+
+    for slot in [
+        "",
+        "named",
+        " strong",
+        "--approve",
+        "@file",
+        "strong --approve",
+    ] {
+        let definition = fixture("~", &format!("slot = '{slot}'"));
+        let error = preflight(&definition, Some(home.path()), None).unwrap_err();
+        assert!(error.to_string().starts_with("slot:"));
+    }
 
     for enable in [
         "[]",
-        "['web']",
         "['unknown']",
         "['none', 'web']",
         "['none', 'none']",
+        "['web', 'web']",
+        "['web,browser']",
+        "['web browser']",
+        "['--approve']",
+        "['@file']",
+        r#"["web\n--approve"]"#,
     ] {
         let definition = fixture("~", &format!("enable = {enable}"));
         let error = preflight(&definition, Some(home.path()), None).unwrap_err();
         assert!(error.to_string().starts_with("enable:"));
     }
-    for extra in ["", "enable = ['none']"] {
+    for extra in ["", "enable = ['none']", "enable = ['web']"] {
         let definition = fixture("~", extra);
         for value in ["", "web", "none"] {
             let error =

@@ -17,7 +17,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ObservationLoss, PendingLaunch,
+    ObservationLoss, PendingLaunch, Selectors,
     desktop::{Desktop, OBSERVATION_TIMEOUT, bounded_command_for},
     monitor::{HostTerminal, Monitor},
     preflight,
@@ -141,7 +141,7 @@ struct Job {
     cwd: PathBuf,
     space: String,
     name: String,
-    disable_resources: bool,
+    selectors: Selectors,
 }
 
 /// Compose the production adapter and event-driven scheduler on the same DB.
@@ -278,7 +278,7 @@ impl InteractiveLauncher {
                                 cwd: job.cwd.clone(),
                                 pivm: pivm.clone(),
                                 extensions,
-                                disable_resources: job.disable_resources,
+                                selectors: job.selectors,
                                 repo_approval,
                                 fixture: fixture_move.is_some(),
                                 fixture_home: fixture_home.clone(),
@@ -378,7 +378,7 @@ impl Launcher for InteractiveLauncher {
                 cwd: checked.cwd().into(),
                 space: checked.space().into(),
                 name: format!("{} #{}", launch.id, launch.execution),
-                disable_resources: checked.disable_optional_resources(),
+                selectors: checked.selectors().clone(),
             })
             .map_err(|_| LaunchFailure::NotStarted)
     }

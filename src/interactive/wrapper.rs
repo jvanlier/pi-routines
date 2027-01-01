@@ -21,7 +21,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    PendingLaunch,
+    PendingLaunch, Selectors,
     desktop::{Desktop, Terminal},
     runner::RepositoryApproval,
 };
@@ -37,7 +37,7 @@ pub struct FixtureRecipe {
     pub cwd: PathBuf,
     pub pivm: PathBuf,
     pub extensions: Vec<PathBuf>,
-    pub disable_resources: bool,
+    pub selectors: Selectors,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -46,7 +46,7 @@ pub(super) struct Recipe {
     pub(super) cwd: PathBuf,
     pub(super) pivm: PathBuf,
     pub(super) extensions: Vec<PathBuf>,
-    pub(super) disable_resources: bool,
+    pub(super) selectors: Selectors,
     pub(super) repo_approval: Option<RepositoryApproval>,
     pub(super) fixture: bool,
     pub(super) fixture_home: Option<PathBuf>,
@@ -55,6 +55,7 @@ pub(super) struct Recipe {
 
 impl Recipe {
     fn validate(&self) -> Result<()> {
+        self.selectors.validate()?;
         ensure!(
             self.cwd.canonicalize().ok().as_ref() == Some(&self.cwd) && self.cwd.is_dir(),
             "wrapper cwd is no longer canonical"
@@ -172,7 +173,7 @@ impl Rendezvous {
                 cwd: fixture.cwd,
                 pivm: fixture.pivm,
                 extensions: fixture.extensions,
-                disable_resources: fixture.disable_resources,
+                selectors: fixture.selectors,
                 repo_approval: None,
                 fixture: true,
                 expected_home: None,
@@ -435,24 +436,30 @@ pub fn run(reference: &str) -> Result<()> {
 }
 
 impl Recipe {
-    pub(super) fn options(&self) -> Vec<&'static str> {
-        let mut args = vec!["--no-handoffs"];
+    pub(super) fn options(&self) -> Vec<String> {
+        let mut args = vec!["--no-handoffs".into()];
         if self.fixture || self.repo_approval.is_some() {
-            args.push("--approve");
+            args.push("--approve".into());
         }
         if self.fixture {
-            args.extend([
-                "--no-extensions",
-                "--no-mcp",
-                "--no-skills",
-                "--no-prompt-templates",
-                "--no-context-files",
-                "--tools",
-                "move_to_worktree,routine_result",
-            ]);
+            args.extend(
+                [
+                    "--no-extensions",
+                    "--no-mcp",
+                    "--no-skills",
+                    "--no-prompt-templates",
+                    "--no-context-files",
+                    "--tools",
+                    "move_to_worktree,routine_result",
+                ]
+                .map(str::to_owned),
+            );
         }
-        if self.disable_resources {
-            args.extend(["--enable", "none"]);
+        if let Some(slot) = &self.selectors.slot {
+            args.extend(["--slot".into(), slot.clone()]);
+        }
+        if let Some(enable) = self.selectors.enable_value() {
+            args.extend(["--enable".into(), enable]);
         }
         args
     }
@@ -677,7 +684,7 @@ mod tests {
             cwd: cwd.clone(),
             pivm: pivm.clone(),
             extensions: vec![],
-            disable_resources: false,
+            selectors: Selectors::default(),
             repo_approval: None,
             fixture: false,
             fixture_home: None,
@@ -708,20 +715,41 @@ mod tests {
     }
 
     #[test]
-    fn production_options_preserve_explicit_none_without_deciding_trust() {
+    fn production_options_forward_selectors_once_without_deciding_trust() {
         let mut recipe = Recipe {
             cwd: PathBuf::new(),
             pivm: PathBuf::new(),
             extensions: vec![],
-            disable_resources: true,
+            selectors: Selectors::default(),
             repo_approval: None,
             fixture: false,
             fixture_home: None,
             expected_home: None,
         };
-        assert_eq!(recipe.options(), ["--no-handoffs", "--enable", "none"]);
-        recipe.disable_resources = false;
         assert_eq!(recipe.options(), ["--no-handoffs"]);
+        recipe.selectors.enable = Some(vec!["none".into()]);
+        assert_eq!(recipe.options(), ["--no-handoffs", "--enable", "none"]);
+        recipe.selectors.slot = Some("strong".into());
+        recipe.selectors.enable = Some(vec!["subagents".into(), "web".into(), "browser".into()]);
+        assert_eq!(
+            recipe.options(),
+            [
+                "--no-handoffs",
+                "--slot",
+                "strong",
+                "--enable",
+                "web,browser,subagents"
+            ]
+        );
+        // A decoded grant cannot bypass the same selector validation as preflight.
+        recipe.selectors.slot = Some("--approve".into());
+        assert!(
+            recipe
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .starts_with("slot:")
+        );
         assert_eq!(
             process_cwd(std::process::id() as i32).unwrap(),
             env::current_dir().unwrap().canonicalize().unwrap()

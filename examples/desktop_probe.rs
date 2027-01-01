@@ -219,7 +219,7 @@ mod mac {
                     cwd: cwd.clone(),
                     pivm: pivm.clone(),
                     extensions: vec![observer.join("observe.ts"), worktree_extension.clone()],
-                    disable_resources: check.disable_optional_resources(),
+                    selectors: check.selectors().clone(),
                 },
             )?;
             let argv = rendezvous.argv(&pending)?;

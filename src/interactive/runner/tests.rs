@@ -128,7 +128,10 @@ fn repository_approval_is_local_to_the_verified_repo_and_mount() {
         cwd: cwd.clone(),
         pivm: root.join("pivm"),
         extensions: vec![],
-        disable_resources: true,
+        selectors: Selectors {
+            slot: None,
+            enable: Some(vec!["none".into()]),
+        },
         repo_approval: guest.repository_approval(&cwd, &[]).unwrap(),
         fixture: false,
         fixture_home: None,
@@ -332,7 +335,7 @@ esac
                     cwd: workspace.join(&definition.name),
                     space: "Fixture".into(),
                     name: id.to_string(),
-                    disable_resources: true
+                    selectors: Selectors::default(),
                 })
                 .is_ok()
         );

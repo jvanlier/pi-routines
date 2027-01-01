@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "macos")]
 pub mod desktop;
@@ -107,12 +108,62 @@ impl PendingLaunch {
     }
 }
 
+const SLOTS: &[&str] = &["cheap", "balanced", "strong", "auto", "review"];
+const RESOURCE_GROUPS: &[&str] = &["web", "browser", "databricks", "subagents"];
+
+/// Requested options for the installed Pi extensions, not evidence of availability.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Selectors {
+    slot: Option<String>,
+    enable: Option<Vec<String>>,
+}
+
+impl Selectors {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.slot
+                .as_deref()
+                .is_none_or(|slot| SLOTS.contains(&slot)),
+            "slot: expected cheap, balanced, strong, auto or review"
+        );
+        if let Some(groups) = &self.enable {
+            ensure!(
+                groups == &["none"]
+                    || (!groups.is_empty()
+                        && groups.iter().enumerate().all(|(index, group)| {
+                            RESOURCE_GROUPS.contains(&group.as_str())
+                                && !groups[..index].contains(group)
+                        })),
+                "enable: expected unique groups from web, browser, databricks, subagents, or none alone"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn enable_value(&self) -> Option<String> {
+        self.enable.as_ref().map(|groups| {
+            if groups == &["none"] {
+                "none".into()
+            } else {
+                RESOURCE_GROUPS
+                    .iter()
+                    .copied()
+                    .filter(|group| groups.iter().any(|requested| requested == group))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            }
+        })
+    }
+}
+
 /// Inputs checked locally, not authorization to create a space, tab or Pi session.
 #[derive(Debug)]
 pub struct Preflight<'a> {
     cwd: PathBuf,
     space: &'a str,
-    disable_optional_resources: bool,
+    selectors: Selectors,
 }
 
 impl Preflight<'_> {
@@ -125,9 +176,8 @@ impl Preflight<'_> {
         self.space
     }
 
-    /// Distinguish an explicit `enable = ["none"]` from omitted `enable`.
-    pub fn disable_optional_resources(&self) -> bool {
-        self.disable_optional_resources
+    pub fn selectors(&self) -> &Selectors {
+        &self.selectors
     }
 }
 
@@ -145,20 +195,14 @@ pub fn preflight<'a>(
         "space: expected a nonblank name without control characters"
     );
     ensure!(
-        definition.slot.is_none(),
-        "slot: availability cannot be verified before launch"
-    );
-    ensure!(
         pi_enable.is_none(),
         "enable: inherited PI_ENABLE is not permitted"
     );
-    let disable_optional_resources = match definition.enable.as_deref() {
-        None => false,
-        Some([selector]) if selector == "none" => true,
-        Some(_) => anyhow::bail!(
-            "enable: only explicit 'none' is supported without a resource readiness check"
-        ),
+    let selectors = Selectors {
+        slot: definition.slot.clone(),
+        enable: definition.enable.clone(),
     };
+    selectors.validate()?;
 
     let authored = &definition.cwd;
     ensure!(!authored.contains('\0'), "cwd: path contains NUL");
@@ -185,7 +229,7 @@ pub fn preflight<'a>(
     Ok(Preflight {
         cwd,
         space: &definition.space,
-        disable_optional_resources,
+        selectors,
     })
 }
 
