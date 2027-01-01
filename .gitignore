@@ -1,0 +1,5 @@
+/target/
+/state/
+/secrets/
+.env
+.env.*
