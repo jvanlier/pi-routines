@@ -105,6 +105,7 @@ impl Desktop {
         Self::ready_mode(app, core, bundle, true)
     }
 
+    #[cfg(feature = "desktop-fixtures")]
     pub(super) fn ready_existing(app: &Path, core: &Path, bundle: &Path) -> Result<Self> {
         Self::ready_mode(app, core, bundle, false)
     }

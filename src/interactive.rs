@@ -24,6 +24,10 @@ enum ObservationLoss {
     StartupTimeout,
     HandoffTimeout,
     AttachmentTimeout,
+    Evidence(&'static str),
+    Unavailable(&'static str),
+    DatabaseContention,
+    Internal,
 }
 
 #[cfg(target_os = "macos")]
@@ -34,6 +38,11 @@ impl std::fmt::Display for ObservationLoss {
             Self::StartupTimeout => "interactive startup timed out",
             Self::HandoffTimeout => "interactive worktree handoff timed out",
             Self::AttachmentTimeout => "Pi runtime attachment timed out",
+            Self::Evidence(reason) | Self::Unavailable(reason) => reason,
+            Self::DatabaseContention => {
+                "interactive monitor database contention exhausted; reconcile assignment"
+            }
+            Self::Internal => "interactive monitor state or storage failed; reconcile assignment",
         })
     }
 }

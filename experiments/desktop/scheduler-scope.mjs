@@ -6,7 +6,14 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
-const [fixture, pivm] = process.argv.slice(1);
+const [fixture, pivm, mode] = process.argv.slice(1);
+assert(['approved-fixture', 'native-trust'].includes(mode));
+if (mode === 'native-trust') {
+  // Refuse the normal account before checking any Pi or login paths.
+  assert.equal(execFileSync('/usr/bin/id', ['-un'], { encoding: 'utf8' }).trim(), 'pi-routines-fixture');
+  assert.equal(process.env.HOME, '/Users/pi-routines-fixture');
+  assert.equal(fs.realpathSync.native(process.env.HOME), process.env.HOME);
+}
 const root = fs.realpathSync.native(fixture);
 const suffix = path.basename(root).match(/^pi-routines-desktop\.([a-zA-Z0-9]+)$/)?.[1];
 assert(suffix && root === fixture && path.dirname(root) === '/private/tmp');
@@ -70,9 +77,33 @@ const mounts = vmMounts(root, vm, true);
 assert.deepEqual(mounts, [root, vm.agent, SHARED_DIR, vm.config].map((location, index) => ({
   location, mountPoint: location, writable: index !== 3,
 })), 'unreviewed mount plan or guest path mapping');
-const move = path.join(HOME, '.pi/agent/extensions/worktree-move/index.ts');
-assert.equal(crypto.createHash('sha256').update(fs.readFileSync(move)).digest('hex'),
-  '26a77d3161d7b6b4c253a3364283f9ef63b60c9f3a72a60011e746ebeb2aa7a6', 'unreviewed move tool result contract');
+let move = null;
+if (mode === 'native-trust') {
+  const { CONTEXT_FILES } = await load('prepare-agent-dir.mjs');
+  const absent = filename => assert.equal(fs.lstatSync(filename, { throwIfNoEntry: false }), undefined, 'non-fixture config or context in isolated trust scope');
+  const contents = (dir, expected) => {
+    assert.equal(fs.realpathSync.native(dir), dir);
+    assert.deepEqual(fs.readdirSync(dir).sort(), expected);
+  };
+  contents(path.join(HOME, '.pi'), ['agent']);
+  contents(path.join(HOME, '.pi/agent'), ['settings.json']);
+  const settings = path.join(HOME, '.pi/agent/settings.json');
+  assert(fs.lstatSync(settings).isFile());
+  assert.deepEqual(JSON.parse(fs.readFileSync(settings, 'utf8')), { defaultProjectTrust: 'ask' });
+  assert.equal(fs.realpathSync.native(SHARED_DIR), SHARED_DIR);
+  assert.deepEqual(fs.readdirSync(SHARED_DIR), [], 'native trust fixture must not share login state');
+  for (const filename of ['.agents', '.gitconfig', '.gitconfig-private', '.config/git', '.config/nvim', '.config/worktrunk', '.config/uv', '.pivm/config.json', '.pivm/allow.txt', '.handoffs']) {
+    absent(path.join(HOME, filename));
+  }
+  for (let dir = cwd;; dir = path.dirname(dir)) {
+    for (const context of CONTEXT_FILES) absent(path.join(dir, context));
+    if (path.dirname(dir) === dir) break;
+  }
+} else {
+  move = path.join(HOME, '.pi/agent/extensions/worktree-move/index.ts');
+  assert.equal(crypto.createHash('sha256').update(fs.readFileSync(move)).digest('hex'),
+    '26a77d3161d7b6b4c253a3364283f9ef63b60c9f3a72a60011e746ebeb2aa7a6', 'unreviewed move tool result contract');
+}
 console.log(JSON.stringify({ cwd, common, instance, lima_home: LIMA_HOME, move, suffix,
   host_mounts: mounts.map(mount => mount.location), guest_mounts: mounts.map(mount => mount.mountPoint),
   session_root: path.join(vm.agent, 'sessions'), excluded_handoff_mount: HANDOFFS_DIR,

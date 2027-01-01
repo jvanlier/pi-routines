@@ -18,7 +18,7 @@ use anyhow::{Context, Result, ensure};
 use super::{
     ObservationLoss, PendingLaunch,
     desktop::{Desktop, OBSERVATION_TIMEOUT, bounded_command_for},
-    monitor::{HostTerminal, Monitor, retry_observation},
+    monitor::{HostTerminal, Monitor},
     preflight,
     wrapper::{Recipe, Rendezvous},
 };
@@ -89,20 +89,37 @@ impl InteractiveLauncher {
         config: Config,
         scope: impl Fn(&Path) -> Result<GuestScope> + Send + 'static,
     ) -> Result<Self> {
-        Self::with_desktop(config, scope, None, |config| {
+        Self::with_desktop(config, scope, None, None, |config| {
             Desktop::ready(&config.desktop_app, &config.core, &config.desktop_bundle)
         })
     }
 
     /// Opt-in only for an operator-verified disposable `prepare.sh` fixture.
     /// The wrapper independently requires the synthetic marker before using approval.
+    #[cfg(feature = "desktop-fixtures")]
     pub fn fixture(
         config: Config,
         scope: impl Fn(&Path) -> Result<GuestScope> + Send + 'static,
         installed_move: PathBuf,
     ) -> Result<Self> {
         let installed_move = installed_move.canonicalize()?;
-        Self::with_desktop(config, scope, Some(installed_move), |config| {
+        Self::with_desktop(config, scope, Some(installed_move), None, |config| {
+            Desktop::ready_existing(&config.desktop_app, &config.core, &config.desktop_bundle)
+        })
+    }
+
+    /// Isolated warm-Desktop trust qualification using production PiVM options.
+    #[cfg(feature = "desktop-fixtures")]
+    pub fn native_trust_fixture(
+        config: Config,
+        scope: impl Fn(&Path) -> Result<GuestScope> + Send + 'static,
+    ) -> Result<Self> {
+        let home = config.home.canonicalize()?;
+        ensure!(
+            home == Path::new("/Users/pi-routines-fixture"),
+            "native trust fixture requires the dedicated disposable login"
+        );
+        Self::with_desktop(config, scope, None, Some(home), |config| {
             Desktop::ready_existing(&config.desktop_app, &config.core, &config.desktop_bundle)
         })
     }
@@ -111,6 +128,7 @@ impl InteractiveLauncher {
         config: Config,
         scope: impl Fn(&Path) -> Result<GuestScope> + Send + 'static,
         fixture_move: Option<PathBuf>,
+        expected_home: Option<PathBuf>,
         open_desktop: impl Fn(&Config) -> Result<Desktop> + Send + 'static,
     ) -> Result<Self> {
         let database = config.database.canonicalize()?;
@@ -176,6 +194,7 @@ impl InteractiveLauncher {
                                 disable_resources: job.disable_resources,
                                 fixture: fixture_move.is_some(),
                                 fixture_home: fixture_home.clone(),
+                                expected_home: expected_home.clone(),
                             },
                         )?;
                         let argv = rendezvous.argv(&job.pending)?;
@@ -423,18 +442,23 @@ impl GuestScope {
         cwd: &Path,
         original_repo: Option<(u64, u64)>,
     ) -> Result<()> {
-        let common = self
-            .git_common
-            .as_ref()
-            .context("assignment has no approved worktree scope")?;
+        let common = self.git_common.as_ref().context(ObservationLoss::Evidence(
+            "move has no verified repository scope",
+        ))?;
         ensure!(
             clean_absolute(cwd)
                 && cwd.starts_with(&self.workspace)
-                && cwd.canonicalize()?.as_path() == cwd
+                && cwd
+                    .canonicalize()
+                    .context(ObservationLoss::Evidence(
+                        "move target cannot be resolved in the verified workspace"
+                    ))?
+                    .as_path()
+                    == cwd
                 && git_common(cwd)? == *common
                 && original_repo.is_some()
                 && self.repo_identity()? == original_repo,
-            "move target is not in the original repository mount"
+            ObservationLoss::Evidence("move target is outside the original repository mount")
         );
         let bytes = git(cwd, &["worktree", "list", "--porcelain", "-z"])?;
         let expected = cwd.to_str().context("unsupported worktree path")?;
@@ -442,7 +466,7 @@ impl GuestScope {
             bytes
                 .split(|&byte| byte == 0)
                 .any(|line| line.strip_prefix(b"worktree ") == Some(expected.as_bytes())),
-            "target is not a registered worktree"
+            ObservationLoss::Evidence("move target is not a registered worktree")
         );
         Ok(())
     }
@@ -460,10 +484,12 @@ impl GuestScope {
         let script = r#"
             pid=$1 cwd_expected=$2 loader=$3 excluded=$4
             shift 4
-            for mount do findmnt -rn -M "$mount" >/dev/null; done
             targets=$(findmnt -rn -o TARGET)
+            for mount do
+                if ! findmnt -rn -M "$mount" >/dev/null; then printf 'mount-violation\n'; exit 0; fi
+            done
             if printf '%s\n' "$targets" | awk -v excluded="$excluded" '$0 == excluded || index($0, excluded "/") == 1 { found = 1 } END { exit !found }'; then
-                exit 1
+                printf 'mount-violation\n'; exit 0
             fi
             test -r /proc/self/stat
             if ! test -d "/proc/$pid"; then printf 'absent\n'; exit 0; fi
@@ -476,11 +502,15 @@ impl GuestScope {
                 if grep -Fzxq -- "$loader" "/proc/$p/cmdline"; then
                     printf '%s:%s\n' "$(cat /proc/sys/kernel/random/boot_id)" "$start"
                     exit 0
+                else
+                    probe_rc=$?
+                    test "$probe_rc" -eq 1 || exit "$probe_rc"
                 fi
                 p=$(awk '/^PPid:/ { print $2 }' "/proc/$p/status")
-                test "$p" -gt 1
+                test -n "$p"
+                if test "$p" -le 1; then break; fi
             done
-            exit 1
+            printf 'ancestry-mismatch\n'
         "#;
         let mut args = vec![
             &lima_home,
@@ -514,20 +544,31 @@ impl GuestScope {
             status.success(),
             "exact guest process could not be verified"
         );
-        let key = std::str::from_utf8(&bytes)?.trim();
-        if matches!(key, "absent" | "mismatch") {
-            return Err(ObservationLoss::Identity.into());
-        }
-        ensure!(
-            key.len() <= 80
-                && key
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() || matches!(b, b'-' | b':'))
-                && key.contains(':'),
-            "invalid guest process identity"
-        );
-        Ok(key.into())
+        guest_identity(&bytes)
     }
+}
+
+fn guest_identity(bytes: &[u8]) -> Result<String> {
+    let evidence = ObservationLoss::Evidence("invalid guest process identity response");
+    let key = std::str::from_utf8(bytes).context(evidence)?.trim();
+    match key {
+        "absent" | "mismatch" | "ancestry-mismatch" => return Err(ObservationLoss::Identity.into()),
+        "mount-violation" => {
+            return Err(ObservationLoss::Evidence(
+                "guest mount scope changed; verify required mounts and absence of handoff mount",
+            )
+            .into());
+        }
+        _ => {}
+    }
+    let (boot, ticks) = key.split_once(':').context(evidence)?;
+    ensure!(
+        boot.len() == 36
+            && boot.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+            && ticks.parse::<u64>().is_ok(),
+        evidence
+    );
+    Ok(key.into())
 }
 
 fn git(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
@@ -541,9 +582,8 @@ fn git(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
         cwd.to_str().context("unsupported git cwd")?,
     ];
     command.extend(args);
-    let (status, bytes) = retry_observation(|| {
-        bounded_command_for(Path::new("/usr/bin/env"), &command, OBSERVATION_TIMEOUT)
-    })?;
+    let (status, bytes) =
+        bounded_command_for(Path::new("/usr/bin/env"), &command, OBSERVATION_TIMEOUT)?;
     ensure!(status.success(), "cannot verify worktree identity");
     Ok(bytes)
 }
@@ -551,11 +591,11 @@ fn git(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
 fn scoped_path(path: &Path, from: &Path, to: &Path) -> Result<PathBuf> {
     ensure!(
         clean_absolute(path),
-        "invalid path in verified mount mapping"
+        ObservationLoss::Evidence("invalid path in verified guest mount scope")
     );
-    let relative = path
-        .strip_prefix(from)
-        .context("path outside verified mount mapping")?;
+    let relative = path.strip_prefix(from).context(ObservationLoss::Evidence(
+        "path outside verified guest mount scope",
+    ))?;
     Ok(to.join(relative))
 }
 

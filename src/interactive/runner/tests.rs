@@ -10,6 +10,25 @@ use crate::{
 };
 
 #[test]
+fn guest_mount_violation_is_distinct_from_transport_failure_and_identity_loss() {
+    let error = guest_identity(b"mount-violation\n").unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<ObservationLoss>(),
+        Some(ObservationLoss::Evidence(_))
+    ));
+    let error = guest_identity(b"absent\n").unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<ObservationLoss>(),
+        Some(ObservationLoss::Identity)
+    ));
+    assert_eq!(
+        guest_identity(b"00000000-0000-4000-8000-000000000001:123\n").unwrap(),
+        "00000000-0000-4000-8000-000000000001:123"
+    );
+    assert!(guest_identity(b"untrusted diagnostic:123\n").is_err());
+}
+
+#[test]
 fn guest_paths_translate_only_under_the_pinned_mount_and_future_mounts_reject_symlinks() {
     assert_eq!(
         scoped_path(
@@ -100,6 +119,7 @@ esac
                 instance: "synthetic".into(),
             })
         },
+        None,
         None,
         |config| Desktop::new(&config.desktop_app, &config.core),
     )

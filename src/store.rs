@@ -653,13 +653,50 @@ impl Store {
         detail: &str,
     ) -> Result<()> {
         let tx = self.0.transaction_with_behavior(Immediate)?;
+        Self::stage_next(&tx, id, at, kind, detail)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Keep exclusion even if the outcome channel, cursor, or evidence is invalid.
+    /// A fault never rewrites an outcome that was already committed.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn record_monitor_fault(&mut self, id: i64, at: i64, detail: &str) -> Result<()> {
+        let tx = self.0.transaction_with_behavior(Immediate)?;
+        let status = tx.query_row("SELECT status FROM executions WHERE id = ?1", [id], |row| {
+            Status::read(row, "status")
+        })?;
+        if status.active() {
+            Self::stage_next(
+                &tx,
+                id,
+                at,
+                EventKind::Transition {
+                    to: Status::Failed,
+                    unresolved: true,
+                },
+                detail,
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn stage_next(
+        tx: &Transaction<'_>,
+        id: i64,
+        at: i64,
+        kind: EventKind<'_>,
+        detail: &str,
+    ) -> Result<()> {
         let sequence = tx.query_row(
             "SELECT COALESCE(MAX(sequence), 0) + 1 FROM events WHERE execution = ?1",
             [id],
             |row| row.get(0),
         )?;
         Self::stage_record(
-            &tx,
+            tx,
             id,
             Evidence {
                 sequence,
@@ -669,9 +706,7 @@ impl Store {
                 detail,
             },
             false,
-        )?;
-        tx.commit()?;
-        Ok(())
+        )
     }
 
     fn stage_record(

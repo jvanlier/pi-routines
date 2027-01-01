@@ -32,6 +32,7 @@ pub const MODE: &str = "__desktop-wrapper";
 
 /// The approved interactive route is limited to disposable fixtures. Do not
 /// generalize its invocation-only approval to arbitrary routine checkouts.
+#[cfg(any(feature = "desktop-fixtures", test))]
 pub struct FixtureRecipe {
     pub cwd: PathBuf,
     pub pivm: PathBuf,
@@ -48,6 +49,7 @@ pub(super) struct Recipe {
     pub(super) disable_resources: bool,
     pub(super) fixture: bool,
     pub(super) fixture_home: Option<PathBuf>,
+    pub(super) expected_home: Option<PathBuf>,
 }
 
 impl Recipe {
@@ -57,6 +59,10 @@ impl Recipe {
             "wrapper cwd is no longer canonical"
         );
         if self.fixture {
+            ensure!(
+                cfg!(any(feature = "desktop-fixtures", test)),
+                "fixture approval is not available in this build"
+            );
             self.validate_fixture()?;
             let home = self
                 .fixture_home
@@ -71,6 +77,16 @@ impl Recipe {
                 self.fixture_home.is_none(),
                 "unexpected production home override"
             );
+        }
+        if self.expected_home.is_some() {
+            ensure!(
+                cfg!(feature = "desktop-fixtures")
+                    && !self.fixture
+                    && self.expected_home.as_deref()
+                        == Some(Path::new("/Users/pi-routines-fixture")),
+                "invalid isolated native-trust home"
+            );
+            self.validate_fixture()?;
         }
         ensure!(
             self.pivm.file_name().is_some_and(|name| name == "pivm")
@@ -132,6 +148,7 @@ pub struct Rendezvous {
 
 impl Rendezvous {
     /// The fixture operator supplies verified covers for every guest mount.
+    #[cfg(any(feature = "desktop-fixtures", test))]
     pub fn fixture(
         pending: &PendingLaunch,
         mounts: &[PathBuf],
@@ -146,6 +163,7 @@ impl Rendezvous {
                 extensions: fixture.extensions,
                 disable_resources: fixture.disable_resources,
                 fixture: true,
+                expected_home: None,
                 fixture_home: Some(
                     PathBuf::from(env::var_os("HOME").context("missing fixture home")?)
                         .canonicalize()?,
@@ -365,9 +383,19 @@ pub fn run(reference: &str) -> Result<()> {
     );
 
     let recipe = &grant.recipe;
+    if let Some(home) = &recipe.expected_home {
+        ensure!(
+            env::var_os("HOME").is_some_and(|actual| Path::new(&actual) == home),
+            "Core wrapper is not in the dedicated fixture login"
+        );
+    }
     let mut command = Command::new(&recipe.pivm);
     command.current_dir(&recipe.cwd).args(recipe.options());
-    if let Some(home) = &recipe.fixture_home {
+    if let Some(home) = recipe
+        .fixture_home
+        .as_ref()
+        .or(recipe.expected_home.as_ref())
+    {
         // Match the offline mountRoot/vmName proof, not Git or HOME overrides
         // that may have been injected by the Core login shell.
         for (key, _) in env::vars_os() {
@@ -638,6 +666,7 @@ mod tests {
             disable_resources: false,
             fixture: false,
             fixture_home: None,
+            expected_home: None,
         };
         let mut pending = PendingLaunch {
             execution: 1,
@@ -672,6 +701,7 @@ mod tests {
             disable_resources: true,
             fixture: false,
             fixture_home: None,
+            expected_home: None,
         };
         assert_eq!(recipe.options(), ["--no-handoffs", "--enable", "none"]);
         recipe.disable_resources = false;

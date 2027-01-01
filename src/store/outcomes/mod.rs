@@ -492,7 +492,10 @@ impl Decision {
     fn invalid(unresolved: bool) -> Self {
         Self {
             invalid: true,
-            ..Self::fail("invalid outcome evidence", unresolved)
+            ..Self::fail(
+                "invalid outcome evidence; verify armed channel and turn sequence",
+                unresolved,
+            )
         }
     }
 }

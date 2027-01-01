@@ -38,7 +38,7 @@ mod mac {
         common: PathBuf,
         instance: String,
         lima_home: PathBuf,
-        r#move: PathBuf,
+        r#move: Option<PathBuf>,
         suffix: String,
         host_mounts: Vec<PathBuf>,
         guest_mounts: Vec<PathBuf>,
@@ -56,16 +56,16 @@ mod mac {
         }
         let [mode, fixture, node, herdr, hc, pivm, lima] = args.as_slice() else {
             anyhow::bail!(
-                "usage: scheduler_desktop_probe --check-verified-disposable|--run-verified-disposable FIXTURE NODE HERDR_APP HC PIVM LIMACTL"
+                "usage: scheduler_desktop_probe MODE FIXTURE NODE HERDR_APP HC PIVM LIMACTL"
             );
         };
-        ensure!(
-            matches!(
-                mode.as_str(),
-                "--check-verified-disposable" | "--run-verified-disposable"
-            ),
-            "explicit fixture mode required"
-        );
+        let (native_trust, check_only) = match mode.as_str() {
+            "--check-verified-disposable" => (false, true),
+            "--run-verified-disposable" => (false, false),
+            "--check-native-trust-disposable" => (true, true),
+            "--run-native-trust-disposable" => (true, false),
+            _ => anyhow::bail!("explicit approved-fixture or native-trust check/run mode required"),
+        };
         let fixture = executable_input(fixture)?;
         let node = executable_input(node)?;
         let herdr = executable_input(herdr)?;
@@ -73,6 +73,10 @@ mod mac {
         let pivm = executable_input(pivm)?;
         let lima = executable_input(lima)?;
         let home = PathBuf::from(env::var_os("HOME").context("missing home")?);
+        ensure!(
+            !native_trust || home == Path::new("/Users/pi-routines-fixture"),
+            "native trust requires the dedicated disposable macOS login"
+        );
         let output = Command::new(node)
             .env_clear()
             .env("HOME", &home)
@@ -87,6 +91,11 @@ mod mac {
             ])
             .arg(&fixture)
             .arg(&pivm)
+            .arg(if native_trust {
+                "native-trust"
+            } else {
+                "approved-fixture"
+            })
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()?;
@@ -99,7 +108,7 @@ mod mac {
             check_planned_path(path)?;
         }
         check_planned_path(&plan.lima_home)?;
-        if mode == "--check-verified-disposable" {
+        if check_only {
             println!(
                 "Verified disposable fixture, unused VM identity and four --no-handoffs mounts (offline)."
             );
@@ -131,13 +140,26 @@ mod mac {
             .open(fixture.join(".scheduler-probe-used"))?
             .sync_all()?;
         let ledger = ledger.keep();
+        // Preserve the verified instance and mount IDs for exact-scope cleanup.
+        // The private directory also avoids logging these paths to the terminal.
+        fs::write(ledger.join("verified-scope.json"), &output.stdout)?;
         let db = ledger.join("probe.sqlite");
         let mut store = Store::open(&db)?;
         let space = format!("routines-scheduler-{}", plan.suffix);
-        let definitions: Vec<_> = ["move-a", "move-b"].into_iter().map(|name| {
-            let after = if name == "move-b" { "Ask red or blue and report needs_attention. After one answer, report success." } else { "Report success with a short synthetic summary." };
+        let names: &[&str] = if native_trust {
+            &["trust"]
+        } else {
+            &["move-a", "move-b"]
+        };
+        let definitions: Vec<_> = names.iter().map(|&name| {
+            let instruction = if native_trust {
+                "Native trust observation fixture. Do not call tools. No inference is expected; the operator closes the disposable tab without answering trust.".into()
+            } else {
+                let after = if name == "move-b" { "Ask red or blue and report needs_attention. After one answer, report success." } else { "Report success with a short synthetic summary." };
+                format!("Call move_to_worktree for {name} as the only action in main. Only after reaching {name}, {after}")
+            };
             Definition { name: name.into(), schedule: "0 0 * * *".into(), timezone: "UTC".into(), body: format!(
-                "+++\nschedule = '0 0 * * *'\ntimezone = 'UTC'\ncwd = '{}'\nspace = '{space}'\nmax_lateness = '0s'\n+++\nSynthetic fixture {}: call move_to_worktree for {name} as the only action in main. Only after reaching {name}, {after}", plan.cwd.display(), plan.suffix) }
+                "+++\nschedule = '0 0 * * *'\ntimezone = 'UTC'\ncwd = '{}'\nspace = '{space}'\nmax_lateness = '0s'\n+++\nSynthetic fixture {}: {instruction}", plan.cwd.display(), plan.suffix) }
         }).collect();
         store.deploy(
             Snapshot {
@@ -154,40 +176,52 @@ mod mac {
             .context("expected Herdr app bundle")?
             .to_path_buf();
         let expected = plan.cwd.clone();
-        let launcher = InteractiveLauncher::fixture(
-            Config {
-                home,
-                database: db,
-                desktop_app: herdr,
-                desktop_bundle: bundle,
-                core: hc,
-                pivm,
-            },
-            move |cwd| {
-                ensure!(
-                    cwd == expected,
-                    "fixture launch requested a different checkout"
-                );
-                Ok(GuestScope {
-                    workspace: fixture.clone(),
-                    mount_covers: plan.host_mounts.clone(),
-                    session_root: plan.session_root.clone(),
-                    guest_workspace: fixture.clone(),
-                    guest_session_root: plan.session_root.clone(),
-                    guest_mounts: plan.guest_mounts.clone(),
-                    excluded_handoff_mount: plan.excluded_handoff_mount.clone(),
-                    git_common: Some(plan.common.clone()),
-                    limactl: lima.clone(),
-                    lima_home: plan.lima_home.clone(),
-                    instance: plan.instance.clone(),
-                })
-            },
-            plan.r#move,
-        )?;
+        let config = Config {
+            home,
+            database: db,
+            desktop_app: herdr,
+            desktop_bundle: bundle,
+            core: hc,
+            pivm,
+        };
+        let installed_move = plan.r#move;
+        let scope = move |cwd: &Path| {
+            ensure!(
+                cwd == expected,
+                "fixture launch requested a different checkout"
+            );
+            Ok(GuestScope {
+                workspace: fixture.clone(),
+                mount_covers: plan.host_mounts.clone(),
+                session_root: plan.session_root.clone(),
+                guest_workspace: fixture.clone(),
+                guest_session_root: plan.session_root.clone(),
+                guest_mounts: plan.guest_mounts.clone(),
+                excluded_handoff_mount: plan.excluded_handoff_mount.clone(),
+                git_common: Some(plan.common.clone()),
+                limactl: lima.clone(),
+                lima_home: plan.lima_home.clone(),
+                instance: plan.instance.clone(),
+            })
+        };
+        let launcher = if native_trust {
+            InteractiveLauncher::native_trust_fixture(config, scope)?
+        } else {
+            InteractiveLauncher::fixture(
+                config,
+                scope,
+                installed_move.context("missing verified move extension")?,
+            )?
+        };
         let (send, receive) = mpsc::channel();
         let engine = thread::spawn(move || scheduler::run(store, launcher, receive));
         println!("Private fixture ledger: {}", ledger.display());
-        let result = observe_assignments(send.clone(), &ledger.join("probe.sqlite"));
+        let result = observe_assignments(
+            send.clone(),
+            &ledger.join("probe.sqlite"),
+            names,
+            native_trust,
+        );
         let _ = send.send(Event::Shutdown);
         engine
             .join()
@@ -204,9 +238,14 @@ mod mac {
         Ok(path.canonicalize()?)
     }
 
-    fn observe_assignments(send: mpsc::Sender<Event>, db: &Path) -> Result<()> {
+    fn observe_assignments(
+        send: mpsc::Sender<Event>,
+        db: &Path,
+        names: &[&str],
+        native_trust: bool,
+    ) -> Result<()> {
         let mut ids = Vec::new();
-        for name in ["move-a", "move-b"] {
+        for &name in names {
             let (reply, result) = mpsc::channel();
             send.send(Event::Manual {
                 id: RoutineId::new("synthetic", name)?,
@@ -220,10 +259,36 @@ mod mac {
         }
         let store = Store::open(db)?;
         let deadline = Instant::now() + Duration::from_secs(240);
-        let mut shown = [None; 2];
+        let mut shown = vec![None; ids.len()];
+        let mut native_terminal_shown = false;
         while Instant::now() < deadline {
             for (index, id) in ids.iter().enumerate() {
                 let row = store.execution(*id)?.context("fixture execution missing")?;
+                if native_trust {
+                    if !native_terminal_shown && let Some(terminal) = &row.terminal_ref {
+                        println!("Exact disposable native-trust terminal: {terminal}");
+                        native_terminal_shown = true;
+                    }
+                    if row.status == Status::Waiting {
+                        ensure!(
+                            row.session_ref.is_none()
+                                && store.outcome_startup_deadline(*id)?.is_none()
+                                && store
+                                    .events(*id)?
+                                    .last()
+                                    .is_some_and(|event| event.detail == "project trust dialog"),
+                            "wait is not the expected native startup trust gate"
+                        );
+                        println!(
+                            "Observed native startup trust wait; no decision sent. Close only the scoped disposable tab."
+                        );
+                        return Ok(());
+                    }
+                    ensure!(
+                        row.status == Status::Starting && row.session_ref.is_none(),
+                        "native trust fixture progressed or failed without the expected wait; close only the scoped tab and do not retry"
+                    );
+                }
                 if shown[index] != Some(row.status) {
                     println!("Fixture assignment {id}: {:?}", row.status);
                     if row.status == Status::Waiting

@@ -35,7 +35,7 @@ Check mode starts neither Desktop nor PiVM. It verifies the known fixture, insta
 Offline preparation and verification from the repository root (use the installed pinned Rust toolchain):
 
 ```sh
-cargo build --locked --example scheduler_desktop_probe
+cargo build --locked --features desktop-fixtures --example scheduler_desktop_probe
 fixture=$(sh experiments/desktop/prepare.sh)
 for branch in move-a move-b; do
   env -i PATH=/usr/bin:/bin HOME="$fixture/git-home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
@@ -48,8 +48,62 @@ target/debug/examples/scheduler_desktop_probe --check-verified-disposable "$fixt
 
 Only after separate authorization to run this **exact** trial on the already-running logged-in Desktop, replace `--check-verified-disposable` with `--run-verified-disposable` and prefix that same command with `env -u PI_ENABLE`. The authorization must cover the two synthetic prompts (including inference and residual SSH/guest argv exposure), invocation-only `--approve`, `--no-handoffs`, the standard shared login mount and normal PiVM maintenance. The fixture driver cannot start or restart Desktop. It prints only scoped assignment status and the exact fixture terminal if it needs the single `Blue` answer. Do not approve a live trust popup, restart Core/Desktop, or use `hc send` to deliver or repeat either assignment. Verify finalization/disarm and close only the returned disposable test tabs, then stop only the proven fixture VM. Never rerun a used or ambiguous fixture. This recipe pre-creates the targets offline; it does not claim verification of Pi creating them, long prompts or skill invocation.
 
+## Native trust: separate, not run
+
+This is an observation-only test. Do not use the already approved two-assignment trial as authorization. It needs a separately authorized **already-running Desktop** in a dedicated macOS login named `pi-routines-fixture` with actual home `/Users/pi-routines-fixture`, an already prepared PiVM base built only from synthetic configuration, and an empty disposable shared mount. Do not set `HOME` to impersonate that login, copy a personal base/credentials, install tools, or edit the owner's settings. If the isolated login and base are not already available, stop. The preflight rejects the normal login before reading its Pi config, requires just the fixture settings `{"defaultProjectTrust":"ask"}`, and rejects other staged config, shared contents and ancestor context files. The fresh fixture's synthetic `.pi/skills` causes Pi to ask about trust.
+
+Use the same build and fresh fixture preparation above, in the dedicated login. After separate consent for this exact fixture, run its check-only mode first:
+
+```sh
+target/debug/examples/scheduler_desktop_probe --check-native-trust-disposable "$fixture" \
+  "$(command -v node)" "$(command -v herdr-app)" "$(command -v hc)" \
+  "$(command -v pivm)" "$(command -v limactl)"
+```
+
+Only after that check passes, with consent covering the single nonsecret synthetic invocation, native popup observation, disposable mounts and exact-ID cleanup, run the same command with `--run-native-trust-disposable` and prefix it with `env -u PI_ENABLE`. This uses production PiVM options: `--no-handoffs`, neither trust override, and no fixture `--approve`. The wrapper rejects a different Core login home. The example sends one synthetic scheduler event and never answers the dialog. Pass evidence is the original fixture terminal's native permission event entering `Waiting`, no attached session or first work, and a suspended persisted startup budget. The driver reports the exact terminal and stops its monitor without inventing an outcome. If work starts, a different wait appears, or the scope is ambiguous, stop and do not retry.
+
+Close without selecting any dialog option. With `ledger` and `terminal` set to the private ledger path and exact terminal printed by this invocation, use only those saved IDs:
+
+```sh
+test "$(/usr/bin/id -un)" = pi-routines-fixture || exit 1
+/usr/bin/pgrep -u "$(/usr/bin/id -u)" -x Herdr >/dev/null || exit 1
+scope="$ledger/verified-scope.json"
+space=$(jq -er '"routines-scheduler-" + .suffix' "$scope")
+tab=$(herdr-app ls | jq -er --arg space "$space" --arg terminal "$terminal" '
+  [(.spaces // .)[] | select(.name==$space and .machine==null) | .tabs[]
+    | select((.terminals | map(.terminal))==[$terminal]) | .id]
+  | if length==1 then .[0] else error("no unique disposable tab") end')
+herdr-app do tab.close "$(jq -nc --arg id "$tab" '{id:$id,confirmed:true}')"
+(cd "$(jq -er .cwd "$scope")" && env -u PI_ENABLE -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR \
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 pivm stop)
+LIMA_HOME=$(jq -er .lima_home "$scope") limactl list --json "$(jq -er .instance "$scope")" \
+  | jq -e 'select(.status=="Stopped") | {status}'
+```
+
+Stop on any ambiguous scope, command reply, tab identity or VM identity; never guess or rerun the assignment. Leave the existing Core and Desktop running. Actual acceptance/resume from native trust is **not** authorized by this recipe; it would need separate consent. No native-trust mode was run in the current change.
+
+## Cold Desktop: read-only prerequisite check, live start blocked
+
+Use a separately authorized disposable macOS login/profile with no unrelated terminals and an already-running, empty warm Core. Desktop must already be absent; never quit it to arrange the trial. A starting point for the read-only gate in that login is:
+
+```sh
+test "$(/usr/bin/id -un)" = pi-routines-fixture || exit 1
+uid=$(/usr/bin/id -u)
+if /usr/bin/pgrep -u "$uid" -x Herdr >/dev/null; then
+  printf '%s\n' 'Blocked: Desktop is already running; do not quit it.' >&2
+  exit 1
+else
+  test "$?" -eq 1 || exit 1
+fi
+/usr/bin/pgrep -u "$uid" -x herdr-core || exit 1
+```
+
+A PID alone is **not** authorization to open the app. Before any live attempt, prove the exact existing Core socket and generation through an observation-only interface that cannot bootstrap Core, and prove that the configured Desktop build has an attach-only launch mode that cannot start, update or restart Core if the pinned server disappears. No such cold-launch control has been established for the installed build. Until it is, stop after preflight: do not invoke the GUI binary, `open`, any Core management command, or a terminal create. Do not use a normal login or manipulate unrelated tabs to pass the gate.
+
+If a supported attach-only mode is established and separately authorized, pin Core identity, use that mode with `/usr/bin/open -g -j -a /Applications/Herdr.app`, then check Desktop command readiness and unchanged Core identity without allocating a tab or invoking PiVM. Stop on any changed or indeterminate identity; do not restart either process. This qualification was not run.
+
 ## Earlier fixture reproduction boundary
 
-`cargo build --locked --example desktop_probe` builds the opt-in driver; it does not run anything. The driver requires a fresh [prepared Desktop fixture](desktop.md#prepare-no-rust-or-app-required), two disposable Worktrunk targets (`move-a` and `move-b`), a private host ledger outside every guest mount, absolute local Herdr/Core/PiVM executables, the installed move extension and the verified disposable VM's expected session directory. The dedicated space name is derived from the fixture suffix (see the example's usage). Before running, verify the installed version, mount scope, exact unused VM identity, matching base and fixture worktree paths, and obtain owner authorization for the exact setup and inference. Do not copy prompts or logs into the repository. Never rerun with an existing ledger or reuse a reference. If startup evidence is missing, close only known synthetic tabs and investigate without replaying the assignment.
+`cargo build --locked --features desktop-fixtures --example desktop_probe` builds the opt-in driver; it does not run anything. Default builds do not expose the fixture approval API or accept a fixture approval recipe. The driver requires a fresh [prepared Desktop fixture](desktop.md#prepare-no-rust-or-app-required), two disposable Worktrunk targets (`move-a` and `move-b`), a private host ledger outside every guest mount, absolute local Herdr/Core/PiVM executables, the installed move extension and the verified disposable VM's expected session directory. The dedicated space name is derived from the fixture suffix (see the example's usage). Before running, verify the installed version, mount scope, exact unused VM identity, matching base and fixture worktree paths, and obtain owner authorization for the exact setup and inference. Do not copy prompts or logs into the repository. Never rerun with an existing ledger or reuse a reference. If startup evidence is missing, close only known synthetic tabs and investigate without replaying the assignment.
 
 The fixture restricts tools and discovery and loads its observer explicitly. Its bounded `session_start` gate demonstrates that Pi allows the host to arm a rebuilt runtime before its continuation. The observer is separate from the #8 outcome writer, but both run in the same trusted fixture guest; the filesystem is not authentication against a malicious guest. Production still needs a non-fixture trust policy: either require independently verified existing trust for the exact checkout, or obtain approval for an invocation-only trust grant tied to reviewed production inputs. The fixture approval supplies neither: the production recipe delegates trust to Pi rather than granting it. The [adapter](../sessions.md#p9-status-production-launch-parked) now implements cold readiness, a serialized worker, a verified-scope requirement, and runtime monitoring. Cold startup and native trust observation were verified offline; the separate warm scheduler-path trial above exercised the launch and handoff adapter live with fixture-only approval. Offline coverage includes a delayed reader on a small nonblocking socket buffer, exact terminal redemption and Core-generation denial, an ambiguous create reply, and the persisted trust budget. The production resolver's mount inventory and native trust reporting still require acceptance verification before deployment. Do not use the test driver as a launch service.
