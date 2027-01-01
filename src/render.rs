@@ -2,13 +2,13 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Datelike, SecondsFormat, Utc};
 use minijinja::{Environment, UndefinedBehavior};
 use serde::Serialize;
 
 use crate::{
-    calendar::{parse_at, previous_tick},
+    calendar::{latest_tick, parse_at, previous_tick},
     definition::{Definition, validate_file},
 };
 
@@ -46,6 +46,10 @@ pub fn prepare_scheduled(
     definition: &Definition,
     scheduled_tick: DateTime<Utc>,
 ) -> Result<PreparedPrompt> {
+    ensure!(
+        latest_tick(definition, scheduled_tick)? == scheduled_tick,
+        "scheduled cutoff is not a cron tick"
+    );
     render_at(definition, scheduled_tick)
 }
 

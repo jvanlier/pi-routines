@@ -33,6 +33,7 @@ fn late_digest_keeps_wednesdays_cutoff_and_matches_preview_and_manual() {
     let wednesday = instant("2026-07-15T18:00:00+02:00");
     let scheduled_tick = latest_tick(&definition, thursday).unwrap();
     assert_eq!(scheduled_tick, wednesday);
+    assert!(prepare_scheduled(&definition, thursday).is_err());
     let scheduled = prepare_scheduled(&definition, scheduled_tick).unwrap();
     assert_eq!(
         scheduled.prompt,
@@ -70,6 +71,12 @@ fn defaults_to_invocation_time_and_handles_weekend_and_subsecond_references() {
 
     let just_after = instant("2026-07-20T18:00:00.001+02:00");
     assert_eq!(previous_tick(&definition, just_after).unwrap(), monday_tick);
+    let manual = prepare_manual(&definition, just_after, None).unwrap();
+    assert_eq!(manual.context.scheduled_at, "2026-07-20T18:00:00.001+02:00");
+    assert_eq!(
+        manual.context.previous_scheduled_at,
+        "2026-07-20T18:00:00+02:00"
+    );
     let just_before = instant("2026-07-20T17:59:59.999+02:00");
     assert_eq!(next_tick(&definition, just_before).unwrap(), monday_tick);
 }
@@ -80,6 +87,8 @@ fn iso_week_and_date_use_the_routines_local_calendar() {
     let result = preview_file(&file, instant("2026-12-31T23:30:00Z"), None).unwrap();
     assert_eq!(result.context.scheduled_date, "2027-01-01");
     assert_eq!(result.context.scheduled_week, "2026-W53");
+    let result = preview_file(&file, instant("2024-12-30T12:00:00Z"), None).unwrap();
+    assert_eq!(result.context.scheduled_week, "2025-W01");
 }
 
 #[test]
@@ -98,23 +107,28 @@ fn five_field_schedule_uses_unix_or() {
         latest_tick(&definition, instant("2026-07-07T20:00:00+02:00")).unwrap(),
         july_monday
     );
+    let (_dir, file) = fixture("0 18 */2 JUL MON", CONTEXT);
+    let definition = validate_file(&file).unwrap();
+    let july_fifth = instant("2026-07-05T18:00:00+02:00");
+    assert_eq!(next_tick(&definition, july_fifth).unwrap(), july_monday);
 }
 
 #[test]
 fn amsterdam_spring_gap_is_skipped_in_both_directions() {
-    for schedule in ["30 2 * * *", "30 2-3 * * *"] {
+    for (schedule, before, after) in [
+        (
+            "30 2 * * *",
+            "2026-03-28T02:30:00+01:00",
+            "2026-03-30T02:30:00+02:00",
+        ),
+        (
+            "30 2-3 * * *",
+            "2026-03-28T03:30:00+01:00",
+            "2026-03-29T03:30:00+02:00",
+        ),
+    ] {
         let (_dir, file) = fixture(schedule, CONTEXT);
         let definition = validate_file(&file).unwrap();
-        let before = if schedule == "30 2 * * *" {
-            "2026-03-28T02:30:00+01:00"
-        } else {
-            "2026-03-28T03:30:00+01:00"
-        };
-        let after = if schedule == "30 2 * * *" {
-            "2026-03-30T02:30:00+02:00"
-        } else {
-            "2026-03-29T03:30:00+02:00"
-        };
         assert_eq!(
             next_tick(&definition, instant(before)).unwrap(),
             instant(after)
@@ -174,6 +188,12 @@ fn at_rejects_gaps_and_requires_a_valid_fold_offset() {
         );
     }
     let (_dir, file) = fixture("30 2 * * *", CONTEXT);
+    let definition = validate_file(&file).unwrap();
+    assert_eq!(
+        next_tick(&definition, instant("2026-10-25T02:45:00+02:00")).unwrap(),
+        instant("2026-10-26T02:30:00+01:00")
+    );
+    assert!(prepare_scheduled(&definition, instant("2026-10-25T02:30:00+01:00")).is_err());
     let invoked_at = instant("2026-10-26T00:00:00Z");
     for (offset, prior) in [
         ("+02:00", "2026-10-24T02:30:00+02:00"),
