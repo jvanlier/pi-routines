@@ -44,6 +44,7 @@ CREATE TABLE executions (
     session_ref TEXT,
     finalized_at INTEGER,
     CHECK ((intent_at IS NULL) = (prompt_digest IS NULL)),
+    CHECK (unresolved = 0 OR intent_at IS NOT NULL),
     UNIQUE (source, name, tick)
 ) STRICT;
 

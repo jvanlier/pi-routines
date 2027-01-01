@@ -548,6 +548,8 @@ impl Store {
 
     /// Persist the event and its effects together. The lifecycle monitor decides
     /// whether independent evidence suffices for a transition (e.g. success).
+    /// After finalization, only trusted recovery may add observations or references
+    /// to an unresolved execution; it cannot change the finished outcome.
     pub fn record(&mut self, id: i64, evidence: Evidence<'_>) -> Result<()> {
         let Evidence {
             sequence,
@@ -584,10 +586,11 @@ impl Store {
                 tx.execute("UPDATE executions SET unresolved = 0 WHERE id = ?1", [id])?;
                 ("resolved", Some(actor))
             }
-            _ if !status.active() => return Err(Error::InvalidTransition),
+            _ if !status.active() && !unresolved => return Err(Error::InvalidTransition),
             EventKind::Transition { to, unresolved } => {
                 if !status.permits(to)
-                    || (unresolved && to != Status::Failed)
+                    || (unresolved && (to != Status::Failed || !intent))
+                    || (status == Status::Stopping && to == Status::Failed && !unresolved)
                     || (!intent && matches!(to, Status::Working | Status::Waiting))
                 {
                     return Err(Error::InvalidTransition);

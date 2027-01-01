@@ -286,19 +286,28 @@ fn manual_and_scheduled_writers_race_without_duplicate_claim_or_intent() {
     for _ in 0..8 {
         let f = Fixture::new();
         let mut store = f.seed();
-        let barrier = Barrier::new(4);
-        let results = thread::scope(|scope| {
-            [MANUAL, MANUAL, TICK, TICK]
-                .map(|trigger| {
-                    let mut contender = f.open();
-                    let barrier = &barrier;
-                    scope.spawn(move || {
-                        barrier.wait();
-                        contender.claim(ALPHA, 1, trigger, 20).unwrap()
-                    })
+        let barrier = Barrier::new(5);
+        let [a, b, c, d, beta] = thread::scope(|scope| {
+            [
+                (ALPHA, MANUAL),
+                (ALPHA, MANUAL),
+                (ALPHA, TICK),
+                (ALPHA, TICK),
+                (BETA, TICK),
+            ]
+            .map(|(id, trigger)| {
+                let mut contender = f.open();
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    contender.claim(id, 1, trigger, 20).unwrap()
                 })
-                .map(|handle| handle.join().unwrap())
+            })
+            .map(|handle| handle.join().unwrap())
         });
+        let beta = claimed(beta);
+        assert_eq!(store.execution(beta).unwrap().unwrap().tick, Some(20));
+        let results = [a, b, c, d];
         let [id] = results
             .iter()
             .filter_map(|claim| match claim {
@@ -340,6 +349,30 @@ fn manual_and_scheduled_writers_race_without_duplicate_claim_or_intent() {
             store.claim(ALPHA, 1, TICK, 22).unwrap(),
             Claim::AlreadyHandled
         );
+    }
+}
+
+#[test]
+fn removal_and_claim_serialize() {
+    let f = Fixture::new();
+    let mut store = f.seed();
+    let mut other = f.open();
+    let barrier = Barrier::new(2);
+    let (claim, deploy) = thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            barrier.wait();
+            other.claim(ALPHA, 1, MANUAL, 25)
+        });
+        barrier.wait();
+        let deploy = f.deploy(&mut store, "alpha", "empty", &[], 25);
+        (worker.join().unwrap(), deploy)
+    });
+    match (claim, deploy) {
+        (Ok(Claim::Claimed(id)), Err(Error::RemovalBlocked { execution, .. })) => {
+            assert_eq!(execution, id)
+        }
+        (Err(Error::NotDeployed), Ok(changes)) => assert_eq!(changes.removed, ["sample"]),
+        outcome => panic!("removal and claim did not serialize: {outcome:?}"),
     }
 }
 
@@ -401,7 +434,8 @@ fn commit_failure_rolls_back_deploy_claim_intent_and_evidence() {
     read.query_row("SELECT count(*) FROM executions", [], |_| Ok(()))
         .unwrap();
     assert_busy(writer.authorize_launch(id, "digest", 21));
-    assert_busy(writer.record(id, transition(1, Status::Failed, true)));
+    assert_busy(writer.record(id, transition(1, Status::Failed, false)));
+    assert_busy(writer.begin_notice(id, Notice::Failure, 21));
     drop(read);
     drop(writer);
     let mut store = f.open();
@@ -410,6 +444,8 @@ fn commit_failure_rolls_back_deploy_claim_intent_and_evidence() {
     assert!(!execution.unresolved);
     assert_eq!(execution.intent_at, None);
     assert!(store.events(id).unwrap().is_empty());
+    assert_eq!(store.delivery(id, Notice::Failure).unwrap(), None);
+    assert!(store.begin_notice(id, Notice::Failure, 22).unwrap());
     assert!(store.authorize_launch(id, "digest", 22).unwrap());
 }
 
@@ -420,6 +456,10 @@ fn restart_preserves_evidence_exclusion_and_notification_keys() {
     let id = claimed(store.claim(ALPHA, 1, MANUAL, 20).unwrap());
     assert!(matches!(
         store.record(id, transition(1, Status::Working, false)),
+        Err(Error::InvalidTransition)
+    ));
+    assert!(matches!(
+        store.record(id, transition(1, Status::Failed, true)),
         Err(Error::InvalidTransition)
     ));
     assert!(store.authorize_launch(id, "digest", 21).unwrap());
@@ -452,7 +492,14 @@ fn restart_preserves_evidence_exclusion_and_notification_keys() {
     assert!(store.finish_notice(id, Notice::Wait(1), true).unwrap());
     assert!(store.begin_notice(id, Notice::Reminder(1), 29).unwrap());
     store
-        .record(id, transition(5, Status::Failed, true))
+        .record(id, transition(5, Status::Stopping, false))
+        .unwrap();
+    assert!(matches!(
+        store.record(id, transition(6, Status::Failed, false)),
+        Err(Error::InvalidTransition)
+    ));
+    store
+        .record(id, transition(6, Status::Failed, true))
         .unwrap();
     assert!(store.begin_notice(id, Notice::Failure, 30).unwrap());
     assert!(store.finish_notice(id, Notice::Failure, false).unwrap());
@@ -462,7 +509,7 @@ fn restart_preserves_evidence_exclusion_and_notification_keys() {
     let execution = store.execution(id).unwrap().unwrap();
     assert_eq!(execution.status, Status::Failed);
     assert!(execution.unresolved);
-    assert_eq!(execution.finalized_at, Some(29));
+    assert_eq!(execution.finalized_at, Some(30));
     assert_eq!(execution.prompt_digest.as_deref(), Some("digest"));
     assert_eq!(execution.terminal_ref.as_deref(), Some("tab-1"));
     assert_eq!(execution.process_ref.as_deref(), Some("process-1"));
@@ -499,14 +546,26 @@ fn restart_preserves_evidence_exclusion_and_notification_keys() {
     assert!(store.begin_notice(id, Notice::Overlap, 30).unwrap());
     assert!(!store.begin_notice(id, Notice::Overlap, 31).unwrap());
     assert!(matches!(
-        store.record(id, transition(6, Status::Succeeded, false)),
+        store.record(id, transition(7, Status::Succeeded, false)),
         Err(Error::InvalidTransition)
     ));
     store
         .record(
             id,
             Evidence {
-                sequence: 6,
+                sequence: 7,
+                turn: None,
+                at: 31,
+                kind: EventKind::Session("recovered-session"),
+                detail: "synthetic recovery reference",
+            },
+        )
+        .unwrap();
+    store
+        .record(
+            id,
+            Evidence {
+                sequence: 8,
                 turn: None,
                 at: 32,
                 kind: EventKind::Resolution { actor: "owner" },
@@ -520,15 +579,29 @@ fn restart_preserves_evidence_exclusion_and_notification_keys() {
             .iter()
             .map(|event| event.sequence)
             .collect::<Vec<_>>(),
-        [1, 2, 3, 4, 5, 6]
+        [1, 2, 3, 4, 5, 6, 7, 8]
     );
-    assert_eq!(history[4].kind, "failed_unresolved");
-    assert_eq!(history[4].turn, Some(1));
-    assert_eq!(history[5].value.as_deref(), Some("owner"));
+    assert_eq!(history[5].kind, "failed_unresolved");
+    assert_eq!(history[5].turn, Some(1));
+    assert_eq!(history[7].value.as_deref(), Some("owner"));
     let resolved = store.execution(id).unwrap().unwrap();
     assert_eq!(resolved.status, Status::Failed);
     assert!(!resolved.unresolved);
-    assert_eq!(resolved.finalized_at, Some(29));
+    assert_eq!(resolved.finalized_at, Some(30));
+    assert_eq!(resolved.session_ref.as_deref(), Some("recovered-session"));
+    assert!(matches!(
+        store.record(
+            id,
+            Evidence {
+                sequence: 9,
+                turn: Some(2),
+                at: 33,
+                kind: EventKind::Observation("late"),
+                detail: "after resolution",
+            }
+        ),
+        Err(Error::InvalidTransition)
+    ));
     assert_eq!(
         store.claim(ALPHA, 1, TICK, 33).unwrap(),
         Claim::AlreadyHandled
