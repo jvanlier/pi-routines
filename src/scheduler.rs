@@ -102,6 +102,8 @@ impl Timer {
 /// The scheduler exclusively owns the store and applies control events serially.
 /// Dropping all event senders or sending Shutdown exits the loop.
 /// Live lifecycle monitoring and evidence-based reattachment are separate milestones.
+/// Startup or scheduled state errors stop the loop rather than dispatching from
+/// untrusted state. Control request errors are returned to their caller.
 pub fn run(store: Store, mut launcher: impl Launcher, events: Receiver<Event>) -> Result<()> {
     Engine::load(store, || SystemTime::now().into())?
         .drive(&mut launcher, |timeout| events.recv_timeout(timeout))
@@ -120,14 +122,14 @@ impl<C: Fn() -> DateTime<Utc>> Engine<C> {
             .into_iter()
             .map(Timer::load)
             .collect::<Result<_>>()?;
-        // Until a live reconciler exists, distinguish proven pre-intent loss
-        // from possible external execution. Neither case replays a claim.
+        // Finalize only proven pre-intent loss. Preserve active work that may
+        // have started for later evidence-based recovery; it still excludes
+        // conflicting launches. No existing claim is replayed.
         for execution in store.unsettled()? {
-            if execution.unresolved {
+            if execution.intent_at.is_some() {
                 continue;
             }
-            let unresolved = execution.intent_at.is_some();
-            let to = if execution.status == Status::Stopping && !unresolved {
+            let to = if execution.status == Status::Stopping {
                 Status::Cancelled
             } else {
                 Status::Failed
@@ -142,12 +144,11 @@ impl<C: Fn() -> DateTime<Utc>> Engine<C> {
                     sequence,
                     turn: None,
                     at: now().timestamp(),
-                    kind: EventKind::Transition { to, unresolved },
-                    detail: if unresolved {
-                        "restart: external execution unknown"
-                    } else {
-                        "restart: no launch intent"
+                    kind: EventKind::Transition {
+                        to,
+                        unresolved: false,
                     },
+                    detail: "restart: no launch intent",
                 },
             )?;
         }

@@ -256,7 +256,9 @@ fn stale_weekend_and_fraction_past_boundary_are_consumed_once() {
     let mut engine = h.start();
     engine.deploy("a", &repo).unwrap();
     h.pass(&mut engine, "2026-07-18T09:00:00Z", Event::Wake);
-    h.pass(&mut engine, "2026-07-17T09:15:00Z", Event::Wake); // backwards into freshness
+    drop(engine);
+    h.clock.set("2026-07-17T09:15:00Z"); // Restart backwards into freshness.
+    let mut engine = h.start();
     h.pass(&mut engine, "2026-07-20T09:15:00.001Z", Event::Wake);
     assert_eq!(h.launcher.calls.len(), 0);
     assert_history(
@@ -479,7 +481,7 @@ fn manual_override_is_independent_and_overlap_does_not_resurrect() {
 }
 
 #[test]
-fn same_named_routines_launch_at_same_tick_and_restart_reconciles_first() {
+fn same_named_routines_launch_together_and_restart_preserves_active_claims() {
     let mut h = Harness::new("2026-07-13T08:59:00Z");
     let a = h.repo("left");
     let b = h.repo("right");
@@ -488,7 +490,7 @@ fn same_named_routines_launch_at_same_tick_and_restart_reconciles_first() {
     let mut engine = h.start();
     engine.deploy("a", &a).unwrap();
     engine.deploy("b", &b).unwrap();
-    h.pass(&mut engine, "2026-07-13T09:00:00Z", Event::Wake);
+    h.pass(&mut engine, "2026-07-13T09:15:00Z", Event::Wake);
     assert_eq!(
         h.launcher
             .calls
@@ -498,24 +500,51 @@ fn same_named_routines_launch_at_same_tick_and_restart_reconciles_first() {
         ["a:journal", "b:journal"]
     );
     drop(engine);
-    h.clock.set("2026-07-14T09:00:00Z");
+    h.clock.set("2026-07-13T09:20:00Z");
     let mut engine = h.start();
-    assert!(
-        h.history()
-            .iter()
-            .all(|row| row.status == Status::Failed && row.unresolved)
-    );
+    h.pass(&mut engine, "2026-07-13T09:20:00Z", Event::Wake);
+    assert_eq!(h.launcher.calls.len(), 2);
     h.pass(&mut engine, "2026-07-14T09:00:00Z", Event::Wake);
     assert_eq!(h.launcher.calls.len(), 2);
     assert_history(
         &h,
         &[
-            (Status::Failed, Some("2026-07-13T09:00:00Z")),
-            (Status::Failed, Some("2026-07-13T09:00:00Z")),
+            (Status::Starting, Some("2026-07-13T09:00:00Z")),
+            (Status::Starting, Some("2026-07-13T09:00:00Z")),
             (Status::SkippedOverlap, Some("2026-07-14T09:00:00Z")),
             (Status::SkippedOverlap, Some("2026-07-14T09:00:00Z")),
         ],
     );
+}
+
+#[test]
+fn deploy_replaces_only_its_source_and_new_files_start_at_next_tick() {
+    let mut h = Harness::new("2026-07-13T08:59:00Z");
+    let a = h.repo("left");
+    let b = h.repo("right");
+    weekday(&a);
+    weekday(&b);
+    let mut engine = h.start();
+    engine.deploy("a", &a).unwrap();
+    engine.deploy("b", &b).unwrap();
+    let untouched = "b:journal".parse().unwrap();
+    let generation = engine.timers[&untouched].row.generation;
+    let deadline = engine.timers[&untouched].due;
+
+    git(&a, &["mv", "routines/journal.md", "routines/new.md"]);
+    git(&a, &["commit", "-m", "Rename fixture routine"]);
+    h.clock.set("2026-07-13T09:00:00Z");
+    let changes = engine.deploy("a", &a).unwrap();
+    assert_eq!(changes.removed, ["journal"]);
+    assert_eq!(changes.added, ["new"]);
+    assert_eq!(engine.timers[&untouched].row.generation, generation);
+    assert_eq!(engine.timers[&untouched].due, deadline);
+    h.pass(&mut engine, "2026-07-13T09:00:00Z", Event::Wake);
+    assert_eq!(h.launcher.calls.len(), 1);
+    assert_eq!(h.launcher.calls[0].id, "b:journal");
+    h.pass(&mut engine, "2026-07-14T09:00:00Z", Event::Wake);
+    assert_eq!(h.launcher.calls.len(), 2);
+    assert_eq!(h.launcher.calls[1].id, "a:new");
 }
 
 #[test]
