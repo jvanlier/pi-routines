@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use pi_routines::store::outcomes::{Applied, Channel, Observation, Signal, Timing};
-use pi_routines::store::{Claim, Definition, RoutineId, Snapshot, Status, Store, Trigger};
+use pi_routines::store::{
+    Claim, Definition, EventKind, Evidence, RoutineId, Snapshot, Status, Store, Trigger,
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -128,7 +130,12 @@ impl Assignment {
     }
 
     fn dir(&self) -> PathBuf {
-        self.channel.extension().parent().unwrap().to_owned()
+        let entry = self.channel.extension();
+        let root = entry.parent().unwrap();
+        root.join(format!(
+            "binding-{}",
+            fs::read_to_string(root.join("current")).unwrap()
+        ))
     }
 
     fn observing(
@@ -197,7 +204,11 @@ fn scheduled_only_and_headless_success_requires_independent_exit() {
     );
     assert!(!a.dir().join("consumed").exists());
     let mut unarmed = Runtime::new(&a.mount.join("extension.ts"));
-    fs::copy(a.dir().join("journal.mjs"), a.mount.join("journal.mjs")).unwrap();
+    fs::copy(
+        a.channel.extension().with_file_name("journal.mjs"),
+        a.mount.join("journal.mjs"),
+    )
+    .unwrap();
     assert_eq!(unarmed.event("startup")["registered"], false);
     let mut runtime = a.attached();
     assert_eq!(ordinary.event("startup")["registered"], false);
@@ -389,12 +400,19 @@ fn handoff_retires_old_arm_before_idle_and_preserves_one_assignment() {
         a.observing(a.next, 6, SESSION, Signal::Settled { clean: true })
             .is_err()
     );
+    a.signal(6, Signal::Exited { clean: true });
+    assert_eq!(a.execution().status, Status::Working);
+    original.event("session_shutdown");
     a.reopen();
-    let replacement = a
-        .store
-        .replace_outcomes(a.id, &a.channel, &a.mount)
-        .unwrap();
+    let entry = a.channel.extension();
+    let selector = entry.parent().unwrap().join("current");
+    let retired_selector = fs::read(&selector).unwrap();
+    let replacement = a.store.replace_outcomes(a.id, &a.channel).unwrap();
+    assert_eq!(entry, replacement.extension());
     let old = std::mem::replace(&mut a.channel, replacement);
+    // Recover the durable selection if the collector died before publishing it.
+    fs::write(&selector, retired_selector).unwrap();
+    a.reopen();
     assert!(
         a.store
             .record_outcome(
@@ -409,7 +427,8 @@ fn handoff_retires_old_arm_before_idle_and_preserves_one_assignment() {
             )
             .is_err()
     );
-    let mut runtime = Runtime::new(&a.channel.extension());
+    // Model a runtime rebuild in the original process with the same -e path.
+    let mut runtime = original;
     assert_eq!(runtime.send(json!({"event":"startup", "session":"wrong-session", "reason":"resume", "restored":true}))["registered"], false);
     assert_eq!(
         runtime.send(json!({"event":"startup", "reason":"resume", "restored":true}))["registered"],
@@ -440,6 +459,61 @@ fn handoff_retires_old_arm_before_idle_and_preserves_one_assignment() {
         a.store.outcome_timing(a.id).unwrap().unwrap().first_work_at,
         Some(3)
     );
+}
+
+#[test]
+fn recovery_after_a_pre_report_error_differs_from_loss_while_awaiting_exit() {
+    for (completion, expected) in [
+        (Signal::Exited { clean: true }, Status::Succeeded),
+        (Signal::Lost, Status::Failed),
+    ] {
+        let mut a = Assignment::new(false);
+        let mut runtime = a.attached();
+        a.start(&mut runtime, 1, 3);
+        a.end(&mut runtime, 1, 4, false);
+        a.start(&mut runtime, 2, 5);
+        assert!(runtime.report("success"));
+        a.end(&mut runtime, 2, 6, true);
+        a.signal(7, Signal::Settled { clean: true });
+        assert_eq!(a.execution().status, Status::Working);
+        a.signal(8, completion);
+        assert_eq!(a.execution().status, expected);
+        assert_eq!(a.execution().unresolved, expected == Status::Failed);
+    }
+}
+
+#[test]
+fn unannounced_reload_never_resets_the_same_binding() {
+    let mut a = Assignment::new(true);
+    let mut runtime = a.attached();
+    a.start(&mut runtime, 1, 3);
+    a.end(&mut runtime, 1, 4, true);
+    runtime.event("session_shutdown");
+    assert_eq!(
+        runtime.send(json!({"event":"startup","reason":"reload"}))["registered"],
+        false
+    );
+    a.start(&mut runtime, 2, 5);
+    assert_eq!(a.end(&mut runtime, 2, 6, true), Applied::RejectedEvidence);
+    assert_eq!(a.execution().status, Status::Failed);
+}
+
+#[test]
+fn resume_invalidates_pre_question_success_with_or_without_early_observation() {
+    for early in [true, false] {
+        let mut a = Assignment::new(true);
+        let mut runtime = a.attached();
+        a.start(&mut runtime, 1, 3);
+        assert!(runtime.report("success"));
+        if early {
+            a.signal(4, Signal::ResultReady(1));
+        }
+        a.signal(5, Signal::Question);
+        a.signal(6, Signal::Resume);
+        a.end(&mut runtime, 1, 7, true);
+        a.signal(8, Signal::Settled { clean: true });
+        assert_eq!(a.execution().status, Status::Waiting);
+    }
 }
 
 #[test]
@@ -555,6 +629,146 @@ fn failed_commit_leaves_final_observation_retryable() {
             .active_seconds,
         2
     );
+}
+
+#[test]
+fn two_assignments_in_one_mount_do_not_share_arms_or_records() {
+    let mut a = Assignment::new(true);
+    let second = RoutineId {
+        source: "other-synthetic",
+        name: ROUTINE.name,
+    };
+    let definition = a.execution().definition;
+    a.store
+        .deploy(
+            Snapshot {
+                alias: second.source,
+                repository: &a._dir.path().join("other.git"),
+                revision: "fixture",
+                routines: &[definition],
+            },
+            0,
+        )
+        .unwrap();
+    let Claim::Claimed(id) = a
+        .store
+        .claim(
+            second,
+            1,
+            Trigger::Scheduled {
+                tick: 1,
+                stale: false,
+            },
+            1,
+        )
+        .unwrap()
+    else {
+        panic!("second claim expected")
+    };
+    a.store.authorize_launch(id, "separate-fixture", 1).unwrap();
+    let sibling = a.store.arm_outcomes(id, &a.mount).unwrap();
+    let sibling_entry = sibling.extension();
+    let sibling_root = sibling_entry.parent().unwrap();
+    let sibling_dir = sibling_root.join(format!(
+        "binding-{}",
+        fs::read_to_string(sibling_root.join("current")).unwrap()
+    ));
+    let mut runtime = a.attached();
+    assert!(!sibling_dir.join("consumed").exists());
+    assert!(
+        a.store
+            .record_outcome(
+                id,
+                &a.channel,
+                Observation {
+                    sequence: 1,
+                    at: 2,
+                    session: Some(SESSION),
+                    signal: Signal::Attached
+                }
+            )
+            .is_err()
+    );
+    a.start(&mut runtime, 1, 3);
+    assert!(runtime.report("success"));
+    a.end(&mut runtime, 1, 4, true);
+    let mut sibling_runtime = Runtime::new(&sibling_entry);
+    assert_eq!(sibling_runtime.event("startup")["registered"], true);
+    for (sequence, signal) in [(1, Signal::Attached), (2, Signal::Start(1))] {
+        a.store
+            .record_outcome(
+                id,
+                &sibling,
+                Observation {
+                    sequence,
+                    at: sequence + 1,
+                    session: Some(SESSION),
+                    signal,
+                },
+            )
+            .unwrap();
+    }
+    for name in ["report-1.json", "turn-1.json"] {
+        fs::copy(a.dir().join(name), sibling_dir.join(name)).unwrap();
+    }
+    assert_eq!(
+        a.store
+            .record_outcome(
+                id,
+                &sibling,
+                Observation {
+                    sequence: 3,
+                    at: 4,
+                    session: Some(SESSION),
+                    signal: Signal::End {
+                        turn: 1,
+                        clean: true
+                    }
+                }
+            )
+            .unwrap(),
+        Applied::RejectedEvidence
+    );
+    assert_eq!(
+        a.store.execution(id).unwrap().unwrap().status,
+        Status::Failed
+    );
+    a.signal(5, Signal::Settled { clean: true });
+    assert_eq!(a.execution().status, Status::Succeeded);
+}
+
+#[test]
+fn stopping_requires_confirmed_exit_and_rejects_further_work() {
+    for (signal, expected) in [
+        (Signal::Exited { clean: false }, Status::Cancelled),
+        (Signal::Lost, Status::Failed),
+    ] {
+        let mut a = Assignment::new(true);
+        let mut runtime = a.attached();
+        a.start(&mut runtime, 1, 3);
+        a.store
+            .record(
+                a.id,
+                Evidence {
+                    sequence: 3,
+                    turn: None,
+                    at: 4,
+                    kind: EventKind::Transition {
+                        to: Status::Stopping,
+                        unresolved: false,
+                    },
+                    detail: "synthetic stop",
+                },
+            )
+            .unwrap();
+        assert!(
+            a.observing(a.next, 5, SESSION, Signal::Settled { clean: true })
+                .is_err()
+        );
+        a.signal(6, signal);
+        assert_eq!(a.execution().status, expected);
+        assert_eq!(a.execution().unresolved, expected == Status::Failed);
+    }
 }
 
 #[test]

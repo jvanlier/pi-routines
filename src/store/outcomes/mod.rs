@@ -75,6 +75,7 @@ enum Phase {
 
 #[derive(Serialize, Deserialize)]
 struct State {
+    loader: String,
     interactive: bool,
     attached: bool,
     session: Option<String>,
@@ -95,8 +96,9 @@ struct State {
 }
 
 impl State {
-    fn new(interactive: bool, at: i64) -> Self {
+    fn new(interactive: bool, at: i64, loader: String) -> Self {
         Self {
+            loader,
             interactive,
             attached: false,
             session: None,
@@ -215,6 +217,9 @@ impl State {
                 if current == Status::Stopping {
                     return Ok(Decision::transition(Status::Cancelled, "exit confirmed"));
                 }
+                if self.handoff {
+                    return Ok(Decision::note("retired handoff process exited"));
+                }
                 return Ok(if clean && self.awaiting_exit && !self.open_turn {
                     if self.verify_prefix(channel).is_ok() {
                         Decision::transition(Status::Succeeded, "clean exit")
@@ -262,7 +267,7 @@ impl State {
                         report @ (Report::Success | Report::Failure | Report::NeedsAttention),
                     )) => {
                         self.early_report = Some(report);
-                        if report == Report::NeedsAttention {
+                        if report == Report::NeedsAttention && !self.discard_turn_result {
                             self.wait()
                         } else {
                             Decision::note("report provisional")
@@ -283,8 +288,11 @@ impl State {
                 self.records.push(seal);
                 self.open_turn = false;
                 self.ended = true;
-                self.fault |= !clean;
-                if !self.discard_turn_result && seal != Report::NoResult {
+                // A later clean retry can recover a pre-report error. A fault
+                // during or after the turn that reported cannot be recovered.
+                self.fault = !clean || self.fault && self.pending.is_some();
+                if seal == Report::Failure || !self.discard_turn_result && seal != Report::NoResult
+                {
                     if self.pending.replace(seal).is_some() {
                         return Ok(Decision::invalid(true));
                     }
@@ -304,10 +312,16 @@ impl State {
                     self.pending = None;
                 }
                 self.question = false;
-                self.discard_turn_result |= matches!(
-                    self.early_report,
-                    Some(Report::Success | Report::NeedsAttention)
-                );
+                if self.open_turn {
+                    let Ok(report) = channel.report(self.current_turn()) else {
+                        return Ok(Decision::invalid(true));
+                    };
+                    if self.early_report.is_some() && self.early_report != report {
+                        return Ok(Decision::invalid(true));
+                    }
+                    self.discard_turn_result |=
+                        matches!(report, Some(Report::Success | Report::NeedsAttention));
+                }
                 self.work()
             }
             Settled { clean } => {
@@ -412,13 +426,13 @@ impl Store {
         let interactive =
             crate::definition::parse(execution.definition.body.as_bytes())?.interactive;
         check_mount(&tx, mount)?;
-        let channel = Channel::create(mount, None)?;
+        let channel = Channel::create(mount)?;
         tx.execute(
             "INSERT INTO outcome_receivers VALUES (?1, ?2, ?3)",
             params![
                 id,
                 channel.token,
-                serde_json::to_string(&State::new(interactive, intent))?
+                serde_json::to_string(&State::new(interactive, intent, channel.loader.clone()))?
             ],
         )?;
         tx.commit()?;
@@ -427,50 +441,57 @@ impl Store {
 
     /// Reopen host state without rearming. If the last collector died after the
     /// DB commit but before the disarm marker, repair the marker before returning.
-    pub fn reopen_outcomes(&self, id: i64, mount: &Path) -> Result<Channel> {
-        let (token, state) = load(&self.0, id)?.context("assignment has no outcome channel")?;
-        check_mount(&self.0, mount)?;
-        let channel = Channel::reopen(mount, token)?;
-        if state.handoff
-            || !self
-                .execution(id)?
-                .context("assignment not found")?
-                .status
-                .active()
-        {
+    pub fn reopen_outcomes(&mut self, id: i64, mount: &Path) -> Result<Channel> {
+        let tx = self.0.transaction_with_behavior(Immediate)?;
+        let (token, state) = load(&tx, id)?.context("assignment has no outcome channel")?;
+        check_mount(&tx, mount)?;
+        let channel = Channel::reopen(mount, state.loader, token)?;
+        if state.handoff || !status(&tx, id)?.active() {
             channel.disarm()?;
+        } else {
+            channel.publish()?;
         }
+        tx.commit()?;
         Ok(channel)
     }
 
     /// Only after independently identifying the same logical session through a
     /// handoff. No new prompt or launch intent. A fresh channel is one-use again.
-    pub fn replace_outcomes(&mut self, id: i64, old: &Channel, mount: &Path) -> Result<Channel> {
+    pub fn replace_outcomes(&mut self, id: i64, old: &Channel) -> Result<Channel> {
         let tx = self.0.transaction_with_behavior(Immediate)?;
         let (token, state) = load(&tx, id)?.context("assignment has no outcome channel")?;
-        let status = tx.query_row("SELECT status FROM executions WHERE id = ?1", [id], |r| {
-            Status::read(r, "status")
-        })?;
+        let status = status(&tx, id)?;
         ensure!(
             token == old.token && state.handoff && status.active() && status != Status::Stopping,
             "no pending handoff for this channel"
         );
-        check_mount(&tx, mount)?;
         old.disarm()?;
-        let channel = Channel::create(mount, state.session.as_deref())?;
+        let channel = old.replacement(
+            state
+                .session
+                .as_deref()
+                .context("handoff has no verified session")?,
+        )?;
         let replacement = State {
             session: state.session,
             next: state.next,
             timing: state.timing,
             question: state.question,
-            ..State::new(state.interactive, state.last_at)
+            ..State::new(state.interactive, state.last_at, state.loader)
         };
         tx.execute(
             "UPDATE outcome_receivers SET channel = ?2, state = ?3 WHERE execution = ?1",
             params![id, channel.token, serde_json::to_string(&replacement)?],
         )?;
         tx.commit()?;
-        Ok(channel)
+        // Publish the replacement only after its binding is durable. Reopen can
+        // finish publication if the collector is interrupted here.
+        let published = self.reopen_outcomes(id, &old.mount)?;
+        ensure!(
+            published.token == channel.token,
+            "outcome binding changed during handoff"
+        );
+        Ok(published)
     }
 
     pub fn outcome_timing(&self, id: i64) -> Result<Option<Timing>> {
@@ -493,9 +514,7 @@ impl Store {
         let tx = self.0.transaction_with_behavior(Immediate)?;
         let (token, mut state) = load(&tx, id)?.context("assignment has no outcome channel")?;
         ensure!(token == channel.token, "stale outcome channel");
-        let status = tx.query_row("SELECT status FROM executions WHERE id = ?1", [id], |r| {
-            Status::read(r, "status")
-        })?;
+        let status = status(&tx, id)?;
         if !status.active() {
             channel.disarm()?;
             return Ok(Applied::Disarmed);
@@ -582,6 +601,14 @@ fn load(conn: &Connection, execution: i64) -> Result<Option<(String, State)>> {
         .optional()?;
     raw.map(|(token, json)| Ok((token, serde_json::from_str(&json)?)))
         .transpose()
+}
+
+fn status(conn: &Connection, id: i64) -> Result<Status> {
+    Ok(
+        conn.query_row("SELECT status FROM executions WHERE id = ?1", [id], |r| {
+            Status::read(r, "status")
+        })?,
+    )
 }
 
 fn check_mount(conn: &Connection, mount: &Path) -> Result<()> {

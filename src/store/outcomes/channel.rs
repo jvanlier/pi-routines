@@ -18,8 +18,10 @@ const ENTRY: &str = "extension.ts";
 /// relative to the pinned channel, never a path taken from a guest message.
 pub struct Channel {
     pub(super) token: String,
+    pub(super) loader: String,
     dir: File,
-    path: PathBuf,
+    root: File,
+    pub(super) mount: PathBuf,
 }
 
 #[derive(Serialize)]
@@ -57,61 +59,100 @@ struct Seal {
 }
 
 impl Channel {
-    pub(super) fn create(mount: &Path, session: Option<&str>) -> Result<Self> {
-        let root = mount_dir(mount)?;
-        let mut bytes = [0u8; 16];
-        getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("channel entropy unavailable"))?;
-        let token = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        let name = format!("outcome-{token}");
-        let c_name = CString::new(name.as_str())?;
-        // Exclusive, private child of the verified mount. Never reuse a directory.
-        if unsafe { libc::mkdirat(root.as_raw_fd(), c_name.as_ptr(), 0o700) } != 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        let channel = Self::at(mount, &root, token)?;
-        channel.write(
+    pub(super) fn create(mount: &Path) -> Result<Self> {
+        let loader = new_token()?;
+        let root = create_dir(&mount_dir(mount)?, &format!("outcome-{loader}"))?;
+        write(
+            &root,
             ENTRY,
             include_bytes!("../../../extensions/outcomes/extension.ts"),
         )?;
-        channel.write(
+        write(
+            &root,
             "journal.mjs",
             include_bytes!("../../../extensions/outcomes/journal.mjs"),
         )?;
-        channel.write(
-            "arm.json",
-            &serde_json::to_vec(&Arm {
-                v: 1,
-                execution: &channel.token,
-                session,
-            })?,
-        )?;
-        channel.dir.sync_all()?;
+        let channel = Self::prepare(mount, loader, root, None)?;
+        channel.publish()?;
         Ok(channel)
     }
 
-    pub(super) fn reopen(mount: &Path, token: String) -> Result<Self> {
-        Self::at(mount, &mount_dir(mount)?, token)
+    pub(super) fn replacement(&self, session: &str) -> Result<Self> {
+        Self::prepare(
+            &self.mount,
+            self.loader.clone(),
+            self.root.try_clone()?,
+            Some(session),
+        )
     }
 
-    fn at(mount: &Path, root: &File, token: String) -> Result<Self> {
-        ensure!(
-            token.len() == 32
-                && token
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-            "invalid outcome channel identifier"
-        );
-        let name = format!("outcome-{token}");
+    fn prepare(mount: &Path, loader: String, root: File, session: Option<&str>) -> Result<Self> {
+        let token = new_token()?;
+        let dir = create_dir(&root, &format!("binding-{token}"))?;
+        write(
+            &dir,
+            "arm.json",
+            &serde_json::to_vec(&Arm {
+                v: 1,
+                execution: &token,
+                session,
+            })?,
+        )?;
+        dir.sync_all()?;
+        root.sync_all()?;
         Ok(Self {
-            dir: open_at(root, &name, libc::O_RDONLY | libc::O_DIRECTORY)?,
             token,
-            path: mount.join(name),
+            loader,
+            dir,
+            root,
+            mount: mount.to_owned(),
         })
     }
 
-    /// Pass only as an explicit Pi extension path; never install in discovery directories.
+    pub(super) fn reopen(mount: &Path, loader: String, token: String) -> Result<Self> {
+        ensure!(
+            valid_token(&loader) && valid_token(&token),
+            "invalid outcome channel identifier"
+        );
+        let root = open_at(
+            &mount_dir(mount)?,
+            &format!("outcome-{loader}"),
+            libc::O_RDONLY | libc::O_DIRECTORY,
+        )?;
+        let dir = open_at(
+            &root,
+            &format!("binding-{token}"),
+            libc::O_RDONLY | libc::O_DIRECTORY,
+        )?;
+        Ok(Self {
+            token,
+            loader,
+            root,
+            dir,
+            mount: mount.to_owned(),
+        })
+    }
+
+    // Republish only the binding selected by private SQLite, never follow a
+    // selector provided by the guest. The Pi runtime reads it only on startup.
+    pub(super) fn publish(&self) -> Result<()> {
+        let staging = CString::new(format!("select-{}", new_token()?))?;
+        write(&self.root, staging.to_str()?, self.token.as_bytes())?;
+        let fd = self.root.as_raw_fd();
+        if unsafe { libc::renameat(fd, staging.as_ptr(), fd, c"current".as_ptr()) } != 0 {
+            let error = io::Error::last_os_error();
+            unsafe { libc::unlinkat(fd, staging.as_ptr(), 0) };
+            return Err(error.into());
+        }
+        self.root.sync_all()?;
+        Ok(())
+    }
+
+    /// Stable across handoffs; pass only as an explicit Pi extension path.
     pub fn extension(&self) -> PathBuf {
-        self.path.join(ENTRY)
+        self.mount
+            .join(format!("outcome-{}", self.loader))
+            .join(ENTRY)
     }
 
     pub(super) fn ready(&self, session: &str) -> Result<()> {
@@ -145,7 +186,7 @@ impl Channel {
     }
 
     pub(super) fn disarm(&self) -> Result<()> {
-        match self.write("disarmed", &[]) {
+        match write(&self.dir, "disarmed", &[]) {
             // Any entry with this name (including a symlink) means closed to the writer.
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
             result => result?,
@@ -171,16 +212,35 @@ impl Channel {
             .map(Some)
             .map_err(|_| anyhow::anyhow!("invalid outcome record"))
     }
+}
 
-    fn write(&self, name: &str, data: &[u8]) -> io::Result<()> {
-        let mut file = open_at(
-            &self.dir,
-            name,
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
-        )?;
-        file.write_all(data)?;
-        file.sync_all()
+fn write(dir: &File, name: &str, data: &[u8]) -> io::Result<()> {
+    let mut file = open_at(dir, name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)?;
+    file.write_all(data)?;
+    file.sync_all()
+}
+
+fn new_token() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("channel entropy unavailable"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn valid_token(token: &str) -> bool {
+    token.len() == 32
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn create_dir(parent: &File, name: &str) -> Result<File> {
+    let c_name = CString::new(name)?;
+    if unsafe { libc::mkdirat(parent.as_raw_fd(), c_name.as_ptr(), 0o700) } != 0 {
+        return Err(io::Error::last_os_error().into());
     }
+    let dir = open_at(parent, name, libc::O_RDONLY | libc::O_DIRECTORY)?;
+    parent.sync_all()?;
+    Ok(dir)
 }
 
 fn mount_dir(path: &Path) -> Result<File> {

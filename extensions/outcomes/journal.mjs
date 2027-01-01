@@ -10,24 +10,19 @@ const TOOL = 'routine_result';
 const statuses = ['success', 'failure', 'needs_attention'];
 const id = (value) => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value);
 
-function readArm(path) {
+function readText(path, limit) {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     if (!fstatSync(fd).isFile()) throw new Error('invalid arm');
-    const bytes = Buffer.alloc(LIMIT + 1);
+    const bytes = Buffer.alloc(limit + 1);
     let size = 0;
     while (size < bytes.length) {
       const count = readSync(fd, bytes, size, bytes.length - size, null);
       if (!count) break;
       size += count;
     }
-    if (size > LIMIT) throw new Error('invalid arm');
-    const arm = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, size)));
-    if (Object.keys(arm).length !== 3 || arm.v !== 1 || typeof arm.execution !== 'string' ||
-        !/^[0-9a-f]{32}$/.test(arm.execution) || (arm.session !== null && !id(arm.session))) {
-      throw new Error('invalid arm');
-    }
-    return arm;
+    if (size > limit) throw new Error('invalid arm');
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, size));
   } finally {
     closeSync(fd);
   }
@@ -43,8 +38,8 @@ function exclusive(path, bytes) {
   }
 }
 
-export function wire(pi, parameters, dir) {
-  let execution, session, turn = 0, active = false, closed = false, result;
+export function wire(pi, parameters, root) {
+  let dir, execution, session, turn = 0, active = false, closed = false, result;
   const close = () => {
     if (closed) return;
     closed = true;
@@ -71,9 +66,15 @@ export function wire(pi, parameters, dir) {
     }
   };
   pi.on('session_start', (event, ctx) => {
-    if (execution || closed || !['startup', 'resume', 'reload'].includes(event.reason) || !enabled()) return;
+    if (execution || closed || !['startup', 'resume', 'reload'].includes(event.reason)) return;
     try {
-      const arm = readArm(join(dir, 'arm.json'));
+      const selected = readText(join(root, 'current'), 32);
+      if (!/^[0-9a-f]{32}$/.test(selected)) return;
+      dir = join(root, `binding-${selected}`);
+      if (!lstatSync(dir).isDirectory() || !enabled()) return;
+      const arm = JSON.parse(readText(join(dir, 'arm.json'), LIMIT));
+      if (Object.keys(arm).length !== 3 || arm.v !== 1 || arm.execution !== selected ||
+          (arm.session !== null && !id(arm.session))) return;
       session = ctx.sessionManager.getSessionId();
       if (!id(session) || (arm.session === null
         ? event.reason !== 'startup' || ctx.sessionManager.getEntries().some((entry) => entry.type === 'message')
