@@ -617,8 +617,33 @@ fn migration_version_survives_reopen_and_future_schema_is_rejected() {
     let version = conn
         .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, MIGRATIONS.len() as i64);
     drop(f.open());
-    conn.pragma_update(None, "user_version", 3).unwrap();
-    assert!(matches!(Store::open(&f.db), Err(Error::SchemaVersion(3))));
+    let future = version + 1;
+    conn.pragma_update(None, "user_version", future).unwrap();
+    assert!(matches!(Store::open(&f.db), Err(Error::SchemaVersion(found)) if found == future));
+}
+
+#[test]
+fn legacy_intent_migrates_without_inventing_render_context() {
+    let f = Fixture::new();
+    let conn = Connection::open(&f.db).unwrap();
+    conn.execute_batch(include_str!("001.sql")).unwrap();
+    conn.execute_batch(include_str!("002.sql")).unwrap();
+    conn.pragma_update(None, "user_version", 2).unwrap();
+    conn.execute_batch("INSERT INTO sources VALUES ('fixture', X'2f66', 'revision', 1);
+        INSERT INTO executions (source, name, revision, definition, schedule, timezone, reference_at, claimed_at, status, intent_at, prompt_digest)
+        VALUES ('fixture', 'journal', 'revision', 'synthetic', '* * * * *', 'UTC', 120, 123, 0, 123, 'legacy-digest');").unwrap();
+    drop(conn);
+
+    let mut store = f.open();
+    let row = store.execution(1).unwrap().unwrap();
+    assert_eq!(row.reference_at, 120);
+    assert_eq!(row.prompt_digest.as_deref(), Some("legacy-digest"));
+    assert_eq!(row.render_context, None);
+    assert!(
+        !store
+            .authorize_launch(1, "replacement-digest", 124)
+            .unwrap()
+    );
 }
