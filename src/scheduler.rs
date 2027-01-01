@@ -54,6 +54,8 @@ pub struct Launch<'a> {
 pub enum LaunchFailure {
     /// The adapter can prove that no external work started.
     NotStarted,
+    /// Proven non-start with a fixed, sanitized diagnostic (never input text).
+    Rejected(&'static str),
     /// Work might have started; keep the routine excluded until reconciled.
     Uncertain,
 }
@@ -384,6 +386,7 @@ fn hand_off(
             }) {
                 Ok(()) => return Ok(ManualOutcome::HandedOff(execution)),
                 Err(LaunchFailure::NotStarted) => ("launcher confirmed non-start", false),
+                Err(LaunchFailure::Rejected(detail)) => (detail, false),
                 Err(LaunchFailure::Uncertain) => ("launcher could not confirm non-start", true),
             }
         }

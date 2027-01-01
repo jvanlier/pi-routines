@@ -33,6 +33,8 @@ Desktop starts the same binary in a fixed internal wrapper mode with only an opa
 
 The reference is visible in Core and is not authentication. The coordinator authenticates the original host child using macOS Unix peer credentials, executable and process identity, the matching Core terminal leader, and kernel-reported peer cwd. It disables native keep, suppresses the PiVM recovery relay and rechecks Core identity. The frame is encoded and bounded before allocation. The accepted socket is made blocking with a bounded write timeout **before** the durable redemption. The wrapper closes the socket and rechecks cwd before exec. There is no second database, generic command endpoint or guest-facing listener.
 
+Pi treats a rendered prompt starting with `@` as a file argument even after `--`. The scheduler rejects it as a non-start before allocating anything in Core and records a fixed diagnostic without the prompt text. It never interprets the argument as a path or rewrites it. `@` within prose and initial `/skill:` prompts still use the unchanged one-shot argv path.
+
 The owner approved residual SSH and guest argv exposure for nonsecret prompts only. Keep credentials and secrets out of prompts and raw prompts out of scheduler logs. The fixture proved that Core launch argv/task remain prompt-free, not that every descendant process or recording surface is private. Recovery from a closed test terminal was simulated by calling the old wrapper reference offline; no Core shutdown or actual native loss-recovery transition was tested. Skill invocation and long-prompt behavior through this wrapper remain unverified.
 
 ### Candidate: scoped rebuild evidence and readiness

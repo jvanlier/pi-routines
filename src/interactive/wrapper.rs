@@ -191,7 +191,7 @@ impl Rendezvous {
         recipe: Recipe,
     ) -> Result<Self> {
         recipe.validate()?;
-        validate_prompt(&pending.prompt)?;
+        validate_prompt(&pending.prompt).map_err(anyhow::Error::msg)?;
         let dir = directory(pending.reference())?;
         ensure!(
             !mounts.is_empty(),
@@ -385,7 +385,7 @@ pub fn run(reference: &str) -> Result<()> {
     let grant: Grant<'_> =
         serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("malformed wrapper grant"))?;
     grant.recipe.validate()?;
-    validate_prompt(&grant.prompt)?;
+    validate_prompt(&grant.prompt).map_err(anyhow::Error::msg)?;
     ensure!(
         env::current_dir()?.canonicalize()? == grant.recipe.cwd,
         "Core started wrapper in the wrong directory"
@@ -521,11 +521,16 @@ fn process_cwd(pid: i32) -> Result<PathBuf> {
     Ok(cwd.canonicalize()?)
 }
 
-fn validate_prompt(prompt: &str) -> Result<()> {
-    ensure!(
-        !prompt.is_empty() && !prompt.contains('\0') && prompt.len() <= 32 * 1024,
-        "unsupported wrapper prompt size or NUL"
-    );
+pub(super) fn validate_prompt(prompt: &str) -> std::result::Result<(), &'static str> {
+    // Pi interprets a positional argument starting with '@' as a file, even after '--'.
+    if prompt.starts_with('@') {
+        return Err(
+            "Pi treats a prompt starting with @ as a file; edit the routine so its rendered prompt does not begin with @",
+        );
+    }
+    if prompt.is_empty() || prompt.contains('\0') || prompt.len() > 32 * 1024 {
+        return Err("rendered prompt must be nonempty, NUL-free and at most 32 KiB");
+    }
     Ok(())
 }
 

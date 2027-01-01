@@ -21,7 +21,7 @@ use super::{
     desktop::{Desktop, OBSERVATION_TIMEOUT, bounded_command_for},
     monitor::{HostTerminal, Monitor},
     preflight,
-    wrapper::{Recipe, Rendezvous},
+    wrapper::{Recipe, Rendezvous, validate_prompt},
 };
 use crate::{
     scheduler::{self, Launch, LaunchFailure, Launcher},
@@ -365,6 +365,7 @@ impl Drop for InteractiveLauncher {
 
 impl Launcher for InteractiveLauncher {
     fn launch(&mut self, launch: Launch<'_>) -> std::result::Result<(), LaunchFailure> {
+        validate_prompt(&launch.prompt.prompt).map_err(LaunchFailure::Rejected)?;
         let checked = preflight(
             launch.definition,
             Some(&self.home),

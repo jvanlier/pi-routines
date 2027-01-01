@@ -197,6 +197,79 @@ fn repository_approval_is_local_to_the_verified_repo_and_mount() {
 }
 
 #[test]
+fn leading_at_prompt_is_recorded_as_non_start_before_queueing() {
+    let private = tempfile::tempdir().unwrap();
+    let cwd = private.path().canonicalize().unwrap();
+    let (queue, jobs) = mpsc::sync_channel(1);
+    let launcher = InteractiveLauncher {
+        queue,
+        stopped: Arc::new(AtomicBool::new(false)),
+        home: cwd.clone(),
+    };
+    let body = format!(
+        "+++\nschedule = '0 9 * * *'\ncwd = '{}'\n+++\n@synthetic-path",
+        cwd.display()
+    );
+    let definition = parse(body.as_bytes()).unwrap();
+    let id = RoutineId::new("fixture", "prompt").unwrap();
+    for input in ["@", "@synthetic-path", "@ file\nmore prose"] {
+        assert!(validate_prompt(input).is_err());
+    }
+    for input in [
+        "Email @someone",
+        " @someone",
+        "--leading dash",
+        "/skill:desktop-fixture use @someone",
+    ] {
+        assert!(validate_prompt(input).is_ok());
+    }
+
+    let database = cwd.join("state.sqlite");
+    let mut store = Store::open(&database).unwrap();
+    store
+        .deploy(
+            Snapshot {
+                alias: "fixture",
+                repository: &cwd,
+                revision: "synthetic",
+                routines: &[store::Definition {
+                    name: id.name().into(),
+                    schedule: definition.schedule.to_string(),
+                    timezone: definition.timezone.name().into(),
+                    body,
+                }],
+            },
+            now(),
+        )
+        .unwrap();
+    let (send, events) = mpsc::channel();
+    let (reply, outcome) = mpsc::channel();
+    send.send(scheduler::Event::Manual {
+        id,
+        at: None,
+        reply,
+    })
+    .unwrap();
+    send.send(scheduler::Event::Shutdown).unwrap();
+    scheduler::run(store, launcher, events).unwrap();
+    let scheduler::ManualOutcome::Failed(execution) = outcome.recv().unwrap().unwrap() else {
+        panic!("expected a confirmed non-start");
+    };
+    let store = Store::open(&database).unwrap();
+    let row = store.execution(execution).unwrap().unwrap();
+    assert_eq!(row.status, Status::Failed);
+    assert!(!row.unresolved && row.terminal_ref.is_none());
+    assert!(matches!(
+        jobs.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected)
+    ));
+    let evidence = store.events(execution).unwrap();
+    assert_eq!(evidence.len(), 1);
+    assert!(evidence[0].detail.contains("edit the routine"));
+    assert!(!evidence[0].detail.contains("synthetic-path"));
+}
+
+#[test]
 fn worker_keeps_lost_create_excluded_without_retrying_or_blocking_another_job() {
     let private = tempfile::tempdir().unwrap();
     let home = private.path().canonicalize().unwrap();
