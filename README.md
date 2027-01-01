@@ -2,11 +2,11 @@
 
 A personal scheduler for PiVM on macOS. One native Rust daemon tracks schedules in SQLite, launches interactive sessions in Herdr Desktop or runs headless, and notifies you when a task needs attention.
 
-**Build foundation only.** The executable exits without doing anything. There is no scheduler or installer yet; the usage examples below describe the design.
+**Not a running scheduler yet.** The executable exits without doing anything. The library includes durable SQLite state; the usage examples below describe the design.
 
 ## Local development
 
-Install `rustup`, `just` and the platform's native linker (Xcode Command Line Tools on macOS). Rustup selects the Rust version, rustfmt and Clippy pinned in `rust-toolchain.toml`. Use Cargo's default registry, crates.io; there are no dependencies yet.
+Install `rustup`, `just` and the platform's native linker (Xcode Command Line Tools on macOS). Rustup selects the Rust version, rustfmt and Clippy pinned in `rust-toolchain.toml`. Use Cargo's default registry, crates.io. The build bundles SQLite.
 
 Run `just check` from a clean checkout, or run the checks individually:
 
