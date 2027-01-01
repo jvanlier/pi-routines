@@ -1,6 +1,6 @@
 # Herdr Desktop launch and continuity probe (#2)
 
-**Live testing stopped at the owner's request after repeated trust popups.** Two uniquely named, initially unused PiVM identities were used across two synthetic fixtures in one dedicated workspace on the already-running Desktop. The owner had authorized normal PiVM maintenance and the shared writable login mount before these trials. No cold Desktop launch or restoration was attempted. Guest versions: Pi 1.12.0 and Worktrunk 0.85.1.
+**Integrated launch worked on warm Desktop; further trust-sensitive trials are parked.** The owner stopped the original trials after repeated trust popups, then authorized a single-invocation approval check on a verified synthetic checkout. Two uniquely named, initially unused PiVM identities were used across two synthetic fixtures in one dedicated workspace on the already-running Desktop. The owner had authorized normal PiVM maintenance and the shared writable login mount before these trials. No cold Desktop launch or restoration was attempted. Guest versions: Pi 1.12.0 and Worktrunk 0.85.1.
 
 ## Observed: authorized PiVM trials on warm Desktop
 
@@ -10,7 +10,11 @@
 - **Concurrent cold PiVM, warm Desktop:** Two overlapping create requests from one `main` registered two sessions before a single new VM became ready. Both executed `move_to_worktree` and produced distinct session IDs and changed files under their respective sibling worktrees; each new file recorded a continuation, and `main` stayed clean. This is concurrent launch into **one** VM, not two simultaneous VM boots. Session-only trust was needed in both original terminals and again after both worktree moves. Those observed gates are the likely source of the reported popups; the probe cannot attribute every popup.
 - **Stop and resources:** The first test VM was stopped after closing its tabs. After the stop request, the two race tabs, the slot-control tab and the inert anchor were closed by their exact IDs, with successful responses. No more trust was approved or launches made. Race VM shutdown and workspace removal were not confirmed. The two fixture trees, private evidence and disposable VM state were left in place.
 
-Prefer structured `argv` with `--` for further work, but keep #9 parked: unattended trust behavior, resource fail-closed validation, a supported terminal-to-current-session-file correlation, cold Desktop and restoration/no-replay remain unverified or unresolved. Do not resume live trials under the current stop instruction.
+## Follow-up: invocation-only approval
+
+All previous test terminals were confirmed finished before any follow-up launch. The old dedicated workspace had disappeared: an exact-ID create request returned `no space` with no allocation. Read-only inspection confirmed PiVM forwards `--approve` unchanged before `--`, and the running test guest's noninteractive Pi help described it as trusting project-local files **for this run**. After checking the checkout contents and mount, one new dedicated workspace ran `pivm --approve --no-tools -- <fresh synthetic marker>`. Pi recorded one exact user turn and a reply, with no trust dialog observed or answered. No trust setting was written by the probe. The tab was closed by ID and the remaining disposable VM stopped; the generated fixture and VM files were retained. No test launcher is known to remain running.
+
+Prefer structured `argv` with `--`. Do not assume approval survives `/wt-move`: preflight did not establish that the rebuilt runtime carries invocation-only approval into the target worktree. That route was not rerun and no earlier dialog was accepted. Keep #9 parked pending prompt-free handoff, fail-closed resource validation, a supported terminal-to-current-session-file correlation, cold Desktop and restoration/no-replay.
 
 ## Earlier Desktop-only baseline
 
