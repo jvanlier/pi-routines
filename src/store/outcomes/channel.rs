@@ -198,7 +198,7 @@ impl Channel {
         Ok(Some(seal.result))
     }
 
-    pub(super) fn disarm(&self) -> Result<()> {
+    pub(crate) fn disarm(&self) -> Result<()> {
         match write(&self.dir, "disarmed", &[]) {
             // Any entry with this name (including a symlink) means closed to the writer.
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),

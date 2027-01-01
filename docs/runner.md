@@ -28,6 +28,8 @@ The scheduler renders from the cached deployed definition, then rechecks wall ti
 
 A failed render records bounded evidence without authorizing launch: the routine filename, line and a bare undefined variable name when available, never the template excerpt, context values or engine debug output. A manual failure returns the execution ID for looking up this evidence. The lower-level store also supports separate claim and authorization; only a newly committed intent permits the initial launch. On restart, reconcile `unsettled` assignments before scheduling. The store persists ordered evidence, finalization and notification attempts, but does not judge guest correlation or liveness, render prompts, send notifications or start sessions.
 
+The [interactive host wrapper](sessions.md#candidate-one-shot-host-wrapper) separates create intent from a one-shot release of prompt bytes. The release is recorded in the existing execution row, not a second durable authority. It is not evidence that the guest received the prompt, and loss after release retains same-routine exclusion until independently reconciled. Schema version 4 keeps both render context and wrapper redemption; upgrading either earlier version-3 layout preserves archived context and never restores a spent grant. The macOS adapter wires this path into the scheduler without adding a control API. The caller must provide a verified `GuestScope`; no production launcher is installed or enabled by the binary's public CLI.
+
 ## Trust boundaries
 
 - Trust the single user, reviewed routine files and executable. PiVM remains the sandbox, not a substitute for reviewing prompts with authenticated tools. Do not add a separate agent permission framework.

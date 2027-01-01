@@ -16,6 +16,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("store/001.sql"),
     include_str!("store/002.sql"),
     include_str!("store/003.sql"),
+    include_str!("store/004.sql"),
 ];
 
 #[path = "store/outcomes/mod.rs"]
@@ -299,7 +300,20 @@ impl Store {
             .ok()
             .filter(|&version| version <= MIGRATIONS.len())
             .ok_or(Error::SchemaVersion(version))?;
+        // The Desktop draft used version 3 for wrapper redemption before main
+        // assigned that version to render context. Keep any spent grants intact.
+        let desktop_draft_v3 = applied == 3
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('executions') WHERE name = 'wrapper_redeemed')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?;
         for (index, sql) in MIGRATIONS.iter().enumerate().skip(applied) {
+            let sql = if desktop_draft_v3 && index == 3 {
+                MIGRATIONS[2]
+            } else {
+                sql
+            };
             tx.execute_batch(sql)?;
             tx.pragma_update(None, "user_version", (index + 1) as i64)?;
         }
@@ -638,15 +652,35 @@ impl Store {
         Ok(updated)
     }
 
+    /// Consume the wrapper's only grant before releasing any prompt data. A
+    /// successful commit is not evidence that the reply, exec or Pi intake ran.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn redeem_wrapper(&mut self, id: i64, digest: &str, terminal: &str) -> Result<bool> {
+        let tx = self.0.transaction_with_behavior(Immediate)?;
+        let updated = tx.execute(
+            "UPDATE executions SET wrapper_redeemed = 1
+             WHERE id = ?1 AND status = ?2 AND intent_at IS NOT NULL
+             AND prompt_digest = ?3 AND terminal_ref = ?4 AND wrapper_redeemed = 0",
+            params![id, Status::Starting as u8, digest, terminal],
+        )?;
+        tx.commit()?;
+        Ok(updated == 1)
+    }
+
     /// Persist the event and its effects together. The lifecycle monitor decides
     /// whether independent evidence suffices for a transition (e.g. success).
     /// After finalization, only trusted recovery may add observations or references
     /// to an unresolved execution; it cannot change the finished outcome.
     pub fn record(&mut self, id: i64, evidence: Evidence<'_>) -> Result<()> {
         let tx = self.0.transaction_with_behavior(Immediate)?;
-        Self::stage_record(&tx, id, evidence)?;
+        Self::stage_record(&tx, id, evidence, false)?;
         tx.commit()?;
         Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn bound_monitor_contention(&self) -> Result<()> {
+        Ok(self.0.busy_timeout(Duration::from_millis(250))?)
     }
 
     /// Host evidence has no external sequence to verify. Allocate it under the
@@ -659,20 +693,58 @@ impl Store {
         detail: &str,
     ) -> Result<()> {
         let tx = self.0.transaction_with_behavior(Immediate)?;
-        let sequence = Self::next_sequence(&tx, id)?;
+        Self::stage_next(&tx, id, None, at, kind, detail, false)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Keep exclusion even if the outcome channel, cursor, or evidence is invalid.
+    /// A fault never rewrites an outcome that was already committed.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn record_monitor_fault(&mut self, id: i64, at: i64, detail: &str) -> Result<()> {
+        let tx = self.0.transaction_with_behavior(Immediate)?;
+        let status = tx.query_row("SELECT status FROM executions WHERE id = ?1", [id], |row| {
+            Status::read(row, "status")
+        })?;
+        if status.active() {
+            Self::stage_next(
+                &tx,
+                id,
+                None,
+                at,
+                EventKind::Transition {
+                    to: Status::Failed,
+                    unresolved: true,
+                },
+                detail,
+                false,
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn stage_next(
+        tx: &Transaction<'_>,
+        id: i64,
+        turn: Option<i64>,
+        at: i64,
+        kind: EventKind<'_>,
+        detail: &str,
+        startup_trust_resumed: bool,
+    ) -> Result<()> {
         Self::stage_record(
-            &tx,
+            tx,
             id,
             Evidence {
-                sequence,
-                turn: None,
+                sequence: Self::next_sequence(tx, id)?,
+                turn,
                 at,
                 kind,
                 detail,
             },
-        )?;
-        tx.commit()?;
-        Ok(())
+            startup_trust_resumed,
+        )
     }
 
     fn next_sequence(tx: &Transaction<'_>, id: i64) -> Result<i64> {
@@ -683,7 +755,12 @@ impl Store {
         )?)
     }
 
-    fn stage_record(tx: &Transaction<'_>, id: i64, evidence: Evidence<'_>) -> Result<()> {
+    fn stage_record(
+        tx: &Transaction<'_>,
+        id: i64,
+        evidence: Evidence<'_>,
+        startup_trust_resumed: bool,
+    ) -> Result<()> {
         let Evidence {
             sequence,
             turn,
@@ -716,7 +793,11 @@ impl Store {
             }
             _ if !status.active() && !unresolved => return Err(Error::InvalidTransition),
             EventKind::Transition { to, unresolved } => {
-                if !status.permits(to)
+                let resumed_startup = startup_trust_resumed
+                    && status == Status::Waiting
+                    && to == Status::Starting
+                    && intent;
+                if !(status.permits(to) || resumed_startup)
                     || (unresolved && (to != Status::Failed || !intent))
                     || (status == Status::Stopping && to == Status::Failed && !unresolved)
                     || (!intent && matches!(to, Status::Working | Status::Waiting))
@@ -728,6 +809,7 @@ impl Store {
                     params![id, to as u8, unresolved, (!to.active()).then_some(at)],
                 )?;
                 let label = match (to, unresolved) {
+                    (Status::Starting, _) => "starting",
                     (Status::Working, _) => "working",
                     (Status::Waiting, _) => "waiting",
                     (Status::Stopping, _) => "stopping",
@@ -748,7 +830,7 @@ impl Store {
                 let (label, sql) = match kind {
                     EventKind::Terminal(_) => (
                         "terminal",
-                        "UPDATE executions SET terminal_ref = ?2 WHERE id = ?1",
+                        "UPDATE executions SET terminal_ref = ?2 WHERE id = ?1 AND (terminal_ref IS NULL OR terminal_ref = ?2)",
                     ),
                     EventKind::Process(_) => (
                         "process",
@@ -759,7 +841,9 @@ impl Store {
                         "UPDATE executions SET session_ref = ?2 WHERE id = ?1",
                     ),
                 };
-                tx.execute(sql, params![id, reference])?;
+                if tx.execute(sql, params![id, reference])? != 1 {
+                    return Err(Error::InvalidTransition);
+                }
                 (label, Some(reference))
             }
             EventKind::Resolution { .. } => return Err(Error::InvalidTransition),

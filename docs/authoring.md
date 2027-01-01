@@ -18,7 +18,7 @@ Summarize my journal entries for {{ scheduled_date }} up to {{ scheduled_at }}.
 Ask me which highlights to keep.
 ```
 
-A deterministic prompt does not guarantee the agent's data sources support historical queries.
+A deterministic prompt does not guarantee the agent's data sources support historical queries. The interactive launcher forwards `slot = "strong"` as `--slot strong` once. It does not verify which model or resources Pi actually loaded; inspect the run before adjusting a future schedule.
 
 ## Headless check
 
@@ -42,7 +42,7 @@ A weekly reading digest can reference `{{ scheduled_week }}`. Put multi-step ins
 ## File contract
 
 - Require a `+++` TOML header with `schedule` (five fields: minute, hour, day of month, month, weekday; Unix OR when both day fields are restricted, including stepped day fields such as `*/2`) and `cwd`, followed by a nonempty Markdown body. Expand `~` on the host; use exactly the requested directory.
-- Defaults: `timezone = "Europe/Amsterdam"`, `interactive = true`, `space = "Routines"`, `max_lateness = "8h"`. Optional `slot` and `enable` (array of Pi resource names) use normal Pi defaults when omitted. Name interactive tabs from the routine and occurrence. No arbitrary shell hooks.
+- Defaults: `timezone = "Europe/Amsterdam"`, `interactive = true`, `space = "Routines"`, `max_lateness = "8h"`. Optional `slot` (`cheap`, `balanced`, `strong`, `auto`, `review`) and `enable` (unique names from `web`, `browser`, `databricks`, `subagents`, or `["none"]` alone) use normal Pi defaults when omitted. These are [requests to Pi](sessions.md#candidate-scoped-rebuild-evidence-and-readiness), not verified selections. Name interactive tabs from the routine and occurrence. No arbitrary shell hooks.
 - Headless `timeout` defaults to `"4h"` from first work. Allow a positive duration override for headless routines only. Startup has a separate fixed ten-minute limit. Interactive work and human waits have no hard runtime limit.
 - Reject unknown fields, invalid cron expressions, timezones and durations when loading a definition. Check template syntax offline; report undefined variables when evaluating the prompt, before any launch. Report filename and location where possible. Treat `render` output as potentially sensitive.
 - Local Neovim Tree-sitter probes recognized `+++` TOML and Markdown body captures. No custom editor integration required. This does not guarantee schema completion or Jinja highlighting.
