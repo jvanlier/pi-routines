@@ -183,6 +183,7 @@ mod mac {
             desktop_bundle: bundle,
             core: hc,
             pivm,
+            approved_repositories: vec![],
         };
         let installed_move = plan.r#move;
         let scope = move |cwd: &Path| {
@@ -199,6 +200,7 @@ mod mac {
                 guest_mounts: plan.guest_mounts.clone(),
                 excluded_handoff_mount: plan.excluded_handoff_mount.clone(),
                 git_common: Some(plan.common.clone()),
+                repository_trust_scope_verified: false,
                 limactl: lima.clone(),
                 lima_home: plan.lima_home.clone(),
                 instance: plan.instance.clone(),

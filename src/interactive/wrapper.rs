@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     PendingLaunch,
     desktop::{Desktop, Terminal},
+    runner::RepositoryApproval,
 };
 use crate::store::Store;
 
@@ -30,8 +31,7 @@ const MAX_FRAME: usize = 96 * 1024;
 const WAIT: Duration = Duration::from_secs(30);
 pub const MODE: &str = "__desktop-wrapper";
 
-/// The approved interactive route is limited to disposable fixtures. Do not
-/// generalize its invocation-only approval to arbitrary routine checkouts.
+/// Restricted disposable recipe, separate from the owner-approved repo policy.
 #[cfg(any(feature = "desktop-fixtures", test))]
 pub struct FixtureRecipe {
     pub cwd: PathBuf,
@@ -47,6 +47,7 @@ pub(super) struct Recipe {
     pub(super) pivm: PathBuf,
     pub(super) extensions: Vec<PathBuf>,
     pub(super) disable_resources: bool,
+    pub(super) repo_approval: Option<RepositoryApproval>,
     pub(super) fixture: bool,
     pub(super) fixture_home: Option<PathBuf>,
     pub(super) expected_home: Option<PathBuf>,
@@ -58,6 +59,16 @@ impl Recipe {
             self.cwd.canonicalize().ok().as_ref() == Some(&self.cwd) && self.cwd.is_dir(),
             "wrapper cwd is no longer canonical"
         );
+        if self.repo_approval.is_some() {
+            let home = self
+                .expected_home
+                .as_ref()
+                .context("missing verified approval home")?;
+            ensure!(
+                !self.fixture && home.is_dir() && home.canonicalize()?.as_path() == home,
+                "repository approval needs a verified home and no fixture overrides"
+            );
+        }
         if self.fixture {
             ensure!(
                 cfg!(any(feature = "desktop-fixtures", test)),
@@ -78,7 +89,7 @@ impl Recipe {
                 "unexpected production home override"
             );
         }
-        if self.expected_home.is_some() {
+        if self.expected_home.is_some() && self.repo_approval.is_none() {
             ensure!(
                 cfg!(feature = "desktop-fixtures")
                     && !self.fixture
@@ -162,6 +173,7 @@ impl Rendezvous {
                 pivm: fixture.pivm,
                 extensions: fixture.extensions,
                 disable_resources: fixture.disable_resources,
+                repo_approval: None,
                 fixture: true,
                 expected_home: None,
                 fixture_home: Some(
@@ -386,27 +398,27 @@ pub fn run(reference: &str) -> Result<()> {
     if let Some(home) = &recipe.expected_home {
         ensure!(
             env::var_os("HOME").is_some_and(|actual| Path::new(&actual) == home),
-            "Core wrapper is not in the dedicated fixture login"
+            "Core wrapper HOME differs from the verified PiVM setup"
         );
+    }
+    if let Some(approval) = &recipe.repo_approval {
+        approval.verify(&recipe.cwd)?;
     }
     let mut command = Command::new(&recipe.pivm);
     command.current_dir(&recipe.cwd).args(recipe.options());
-    if let Some(home) = recipe
-        .fixture_home
-        .as_ref()
-        .or(recipe.expected_home.as_ref())
-    {
-        // Match the offline mountRoot/vmName proof, not Git or HOME overrides
-        // that may have been injected by the Core login shell.
+    if recipe.fixture_home.is_some() || recipe.expected_home.is_some() {
+        // Match the verified Git mount root, not overrides injected by Core.
         for (key, _) in env::vars_os() {
             if key.as_encoded_bytes().starts_with(b"GIT_") {
                 command.env_remove(key);
             }
         }
         command
-            .env("HOME", home)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1");
+    }
+    if let Some(home) = &recipe.fixture_home {
+        command.env("HOME", home);
     }
     // Keep host/guest integration scoped to the observer and disallow native
     // resume metadata even though keep was disabled before releasing the prompt.
@@ -423,11 +435,13 @@ pub fn run(reference: &str) -> Result<()> {
 }
 
 impl Recipe {
-    fn options(&self) -> Vec<&'static str> {
+    pub(super) fn options(&self) -> Vec<&'static str> {
         let mut args = vec!["--no-handoffs"];
+        if self.fixture || self.repo_approval.is_some() {
+            args.push("--approve");
+        }
         if self.fixture {
             args.extend([
-                "--approve",
                 "--no-extensions",
                 "--no-mcp",
                 "--no-skills",
@@ -664,6 +678,7 @@ mod tests {
             pivm: pivm.clone(),
             extensions: vec![],
             disable_resources: false,
+            repo_approval: None,
             fixture: false,
             fixture_home: None,
             expected_home: None,
@@ -699,6 +714,7 @@ mod tests {
             pivm: PathBuf::new(),
             extensions: vec![],
             disable_resources: true,
+            repo_approval: None,
             fixture: false,
             fixture_home: None,
             expected_home: None,

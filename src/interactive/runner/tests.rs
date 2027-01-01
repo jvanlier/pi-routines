@@ -61,6 +61,139 @@ fn guest_paths_translate_only_under_the_pinned_mount_and_future_mounts_reject_sy
 }
 
 #[test]
+fn repository_approval_is_local_to_the_verified_repo_and_mount() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let workspace = root.join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    git(&workspace, &["init", "--bare", ".git"]).unwrap();
+    let common = workspace.join(".git");
+    // Create a commit without hooks, a checkout, or personal Git config.
+    let tree = git(&common, &["mktree"]).unwrap();
+    let tree = std::str::from_utf8(&tree).unwrap().trim();
+    let commit = git(
+        &common,
+        &[
+            "-c",
+            "user.name=Synthetic",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgSign=false",
+            "commit-tree",
+            tree,
+            "-m",
+            "synthetic",
+        ],
+    )
+    .unwrap();
+    let commit = std::str::from_utf8(&commit).unwrap().trim();
+    git(&common, &["update-ref", "refs/heads/main", commit]).unwrap();
+    let cwd = workspace.join("main");
+    let sibling = workspace.join("sibling");
+    git(&common, &["worktree", "add", cwd.to_str().unwrap(), "main"]).unwrap();
+    git(
+        &common,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "sibling",
+            sibling.to_str().unwrap(),
+            "main",
+        ],
+    )
+    .unwrap();
+    let outside = root.join("workspace-other");
+    fs::create_dir(&outside).unwrap();
+    git(&outside, &["init"]).unwrap();
+    let outside_common = outside.join(".git");
+    let mut guest = GuestScope {
+        workspace: workspace.clone(),
+        mount_covers: vec![workspace.clone(), root.join("agent")],
+        session_root: root.join("agent/sessions"),
+        guest_workspace: workspace.clone(),
+        guest_session_root: root.join("agent/sessions"),
+        guest_mounts: vec![workspace.clone(), root.join("agent")],
+        excluded_handoff_mount: root.join("handoffs"),
+        git_common: Some(common.clone()),
+        repository_trust_scope_verified: true,
+        limactl: PathBuf::from("/usr/bin/false"),
+        lima_home: root.clone(),
+        instance: "synthetic".into(),
+    };
+    guest.validate(&cwd, &root.join("private/db")).unwrap();
+    let approvals = [RepositoryApproval::from_worktree(&cwd).unwrap()];
+    let mut recipe = Recipe {
+        cwd: cwd.clone(),
+        pivm: root.join("pivm"),
+        extensions: vec![],
+        disable_resources: true,
+        repo_approval: guest.repository_approval(&cwd, &[]).unwrap(),
+        fixture: false,
+        fixture_home: None,
+        expected_home: None,
+    };
+    assert_eq!(recipe.options(), ["--no-handoffs", "--enable", "none"]);
+    recipe.repo_approval = guest.repository_approval(&cwd, &approvals).unwrap();
+    assert_eq!(
+        recipe.options(),
+        ["--no-handoffs", "--approve", "--enable", "none"]
+    );
+    assert!(
+        guest
+            .repository_approval(&sibling, &approvals)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        guest
+            .verify_target(&sibling, Some(approvals[0].identity))
+            .is_ok()
+    );
+    assert!(
+        guest
+            .verify_target(&outside, Some(approvals[0].identity))
+            .is_err()
+    );
+    assert!(
+        guest
+            .repository_approval(&cwd.join(".git"), &approvals)
+            .is_err()
+    );
+    guest.git_common = Some(outside_common);
+    assert!(
+        guest
+            .repository_approval(&outside, &approvals)
+            .unwrap()
+            .is_none()
+    );
+    guest.git_common = Some(common.clone());
+    guest.repository_trust_scope_verified = false;
+    assert!(guest.repository_approval(&cwd, &approvals).is_err());
+    guest.repository_trust_scope_verified = true;
+    guest.mount_covers.push(root.clone());
+    assert!(guest.repository_approval(&cwd, &approvals).is_err());
+    guest.mount_covers.pop();
+    guest.guest_mounts.push(root.clone());
+    assert!(guest.repository_approval(&cwd, &approvals).is_err());
+    guest.guest_mounts.pop();
+    let external = root.join("external");
+    let external = external.to_str().unwrap();
+    git(
+        &common,
+        &["worktree", "add", "-b", "external", external, "main"],
+    )
+    .unwrap();
+    assert!(guest.repository_approval(&cwd, &approvals).is_err());
+    assert!(recipe.repo_approval.as_ref().unwrap().verify(&cwd).is_err());
+    git(&common, &["worktree", "remove", external]).unwrap();
+    fs::rename(&common, workspace.join("old.git")).unwrap();
+    git(&workspace, &["init", "--bare", ".git"]).unwrap();
+    assert!(recipe.repo_approval.as_ref().unwrap().verify(&cwd).is_err());
+}
+
+#[test]
 fn worker_keeps_lost_create_excluded_without_retrying_or_blocking_another_job() {
     let private = tempfile::tempdir().unwrap();
     let home = private.path().canonicalize().unwrap();
@@ -102,6 +235,7 @@ esac
             desktop_bundle: bundle,
             core: app.clone(),
             pivm,
+            approved_repositories: vec![],
         },
         move |cwd| {
             ensure!(cwd.ends_with("accepted"), "simulated mount refusal");
@@ -114,6 +248,7 @@ esac
                 guest_mounts: vec![guest_root.clone(), agent_root.clone()],
                 excluded_handoff_mount: PathBuf::from("/synthetic-handoffs"),
                 git_common: None,
+                repository_trust_scope_verified: false,
                 limactl: cli.clone(),
                 lima_home: guest_root.clone(),
                 instance: "synthetic".into(),

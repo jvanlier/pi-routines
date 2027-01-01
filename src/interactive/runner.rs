@@ -14,6 +14,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 
 use super::{
     ObservationLoss, PendingLaunch,
@@ -41,6 +42,11 @@ pub struct GuestScope {
     pub guest_mounts: Vec<PathBuf>,
     pub excluded_handoff_mount: PathBuf,
     pub git_common: Option<PathBuf>,
+    /// Host attestation for the effective PiVM/Pi configuration, not guest
+    /// evidence. True only after checking that configured project loading and
+    /// runtime-switch routes stay in this repository workspace. Unknown or
+    /// known out-of-scope routes must leave this false.
+    pub repository_trust_scope_verified: bool,
     pub limactl: PathBuf,
     pub lima_home: PathBuf,
     pub instance: String,
@@ -53,6 +59,75 @@ pub struct Config {
     pub desktop_bundle: PathBuf,
     pub core: PathBuf,
     pub pivm: PathBuf,
+    /// Explicit owner opt-ins, constructed by the trusted host embedding.
+    pub approved_repositories: Vec<RepositoryApproval>,
+}
+
+/// In-memory owner approval for one local Git common directory. A path reused
+/// for a different repository does not inherit approval.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepositoryApproval {
+    common: PathBuf,
+    identity: (u64, u64),
+}
+
+impl RepositoryApproval {
+    pub fn from_worktree(owner_approved_worktree: &Path) -> Result<Self> {
+        let cwd = owner_approved_worktree.canonicalize()?;
+        let common = git_common(&cwd)?;
+        let identity = directory_identity(&common)?;
+        require_registered_worktree(
+            &cwd,
+            &git(&cwd, &["worktree", "list", "--porcelain", "-z"])?,
+        )?;
+        Ok(Self { common, identity })
+    }
+
+    fn workspace(&self) -> Result<&Path> {
+        ensure!(
+            self.common.file_name().is_some_and(|name| name == ".git"),
+            "unsupported approved repository layout"
+        );
+        self.common
+            .parent()
+            .context("missing approved repository workspace")
+    }
+
+    pub(super) fn verify(&self, cwd: &Path) -> Result<()> {
+        let workspace = self.workspace()?;
+        ensure!(
+            cwd.starts_with(workspace)
+                && cwd != self.common
+                && cwd.canonicalize()?.as_path() == cwd
+                && directory_identity(&self.common)? == self.identity
+                && git_common(cwd)? == self.common,
+            "approved repository identity changed or cwd is not a checkout"
+        );
+        // Installed PiVM mounts a checkout directly except for the Worktrunk
+        // bare layout, where it mounts the parent of the common .git directory.
+        ensure!(
+            cwd == workspace
+                || git(&self.common, &["rev-parse", "--is-bare-repository"])? == b"true\n",
+            "approved checkout does not mount the repository workspace"
+        );
+        let listing = git(cwd, &["worktree", "list", "--porcelain", "-z"])?;
+        require_registered_worktree(cwd, &listing)?;
+        for entry in listing
+            .split(|&byte| byte == 0)
+            .filter_map(|line| line.strip_prefix(b"worktree "))
+        {
+            let target = Path::new(std::str::from_utf8(entry)?);
+            ensure!(
+                clean_absolute(target)
+                    && target.starts_with(workspace)
+                    && target.canonicalize()?.as_path() == target
+                    && (target == self.common || git_common(target)? == self.common),
+                "registered worktree is outside the approved repository workspace"
+            );
+        }
+        Ok(())
+    }
 }
 
 pub struct InteractiveLauncher {
@@ -131,6 +206,11 @@ impl InteractiveLauncher {
         expected_home: Option<PathBuf>,
         open_desktop: impl Fn(&Config) -> Result<Desktop> + Send + 'static,
     ) -> Result<Self> {
+        ensure!(
+            config.approved_repositories.is_empty()
+                || (fixture_move.is_none() && expected_home.is_none()),
+            "repository approvals are not allowed in fixture mode"
+        );
         let database = config.database.canonicalize()?;
         let parent = database
             .parent()
@@ -174,14 +254,21 @@ impl InteractiveLauncher {
                         check_startup_budget(row.claimed_at)?;
                         let mut guest = scope(&job.cwd)?;
                         guest.validate(&job.cwd, &database)?;
+                        let repo_approval =
+                            guest.repository_approval(&job.cwd, &config.approved_repositories)?;
+                        let (original_repo, launch_home) = match &repo_approval {
+                            Some(approval) => {
+                                (Some(approval.identity), Some(config.home.canonicalize()?))
+                            }
+                            None => (guest.repo_identity()?, expected_home.clone()),
+                        };
                         // Refresh only before each new create. The monitor pins
                         // this generation; it never adopts a replacement Core.
                         let mut desktop = open_desktop(&config)?;
                         let monitor_store = Store::open(&database)?;
                         let channel = store.arm_outcomes(row.id, &guest.workspace)?;
                         armed_mount = Some(guest.workspace.clone());
-                        let mut monitor =
-                            Monitor::prepare(row.id, channel, guest.repo_identity()?, &guest)?;
+                        let mut monitor = Monitor::prepare(row.id, channel, original_repo, &guest)?;
                         let mut extensions = vec![guest.guest_loader(&monitor.extension())?];
                         extensions.extend(fixture_move.iter().cloned());
                         let rendezvous = Rendezvous::bind(
@@ -192,9 +279,10 @@ impl InteractiveLauncher {
                                 pivm: pivm.clone(),
                                 extensions,
                                 disable_resources: job.disable_resources,
+                                repo_approval,
                                 fixture: fixture_move.is_some(),
                                 fixture_home: fixture_home.clone(),
-                                expected_home: expected_home.clone(),
+                                expected_home: launch_home,
                             },
                         )?;
                         let argv = rendezvous.argv(&job.pending)?;
@@ -311,6 +399,9 @@ fn fail(store: &mut Store, id: i64, creating: bool, error: &anyhow::Error) {
         "interactive startup timed out before allocation"
     } else if creating {
         "Desktop allocation or grant uncertain"
+    } else if let Some(ObservationLoss::Evidence(detail)) = error.downcast_ref::<ObservationLoss>()
+    {
+        detail
     } else {
         "interactive preflight or readiness rejected launch"
     };
@@ -427,13 +518,42 @@ impl GuestScope {
         scoped_path(host, &self.workspace, &self.guest_workspace)
     }
 
+    fn repository_approval(
+        &self,
+        cwd: &Path,
+        approvals: &[RepositoryApproval],
+    ) -> Result<Option<RepositoryApproval>> {
+        let Some(approval) = approvals
+            .iter()
+            .find(|approval| Some(&approval.common) == self.git_common.as_ref())
+        else {
+            return Ok(None);
+        };
+        let workspace = approval.workspace()?;
+        ensure!(
+            self.repository_trust_scope_verified
+                && self.workspace == workspace
+                && exact_workspace_mount(&self.mount_covers, workspace)
+                && exact_workspace_mount(&self.guest_mounts, &self.guest_workspace),
+            ObservationLoss::Evidence(
+                "repository approval requires verified runtime routes and an exact workspace mount"
+            )
+        );
+        approval.verify(cwd).map_err(|_| {
+            ObservationLoss::Evidence(
+                "repository approval rejected; verify Git identity and registered worktree paths",
+            )
+        })?;
+        Ok(Some(RepositoryApproval {
+            common: approval.common.clone(),
+            identity: approval.identity,
+        }))
+    }
+
     pub(super) fn repo_identity(&self) -> Result<Option<(u64, u64)>> {
         self.git_common
-            .as_ref()
-            .map(|common| {
-                let metadata = fs::metadata(common)?;
-                Ok((metadata.dev(), metadata.ino()))
-            })
+            .as_deref()
+            .map(directory_identity)
             .transpose()
     }
 
@@ -447,6 +567,7 @@ impl GuestScope {
         ))?;
         ensure!(
             clean_absolute(cwd)
+                && cwd != common
                 && cwd.starts_with(&self.workspace)
                 && cwd
                     .canonicalize()
@@ -460,15 +581,7 @@ impl GuestScope {
                 && self.repo_identity()? == original_repo,
             ObservationLoss::Evidence("move target is outside the original repository mount")
         );
-        let bytes = git(cwd, &["worktree", "list", "--porcelain", "-z"])?;
-        let expected = cwd.to_str().context("unsupported worktree path")?;
-        ensure!(
-            bytes
-                .split(|&byte| byte == 0)
-                .any(|line| line.strip_prefix(b"worktree ") == Some(expected.as_bytes())),
-            ObservationLoss::Evidence("move target is not a registered worktree")
-        );
-        Ok(())
+        require_registered_worktree(cwd, &git(cwd, &["worktree", "list", "--porcelain", "-z"])?)
     }
 
     /// Independently observe an exact guest process, with no startup or prompt.
@@ -624,6 +737,32 @@ pub fn check_planned_path(path: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+fn exact_workspace_mount(mounts: &[PathBuf], workspace: &Path) -> bool {
+    mounts.iter().any(|mount| mount == workspace)
+        && !mounts.iter().any(|mount| {
+            mount != workspace && (workspace.starts_with(mount) || mount.starts_with(workspace))
+        })
+}
+
+fn directory_identity(path: &Path) -> Result<(u64, u64)> {
+    let metadata = fs::metadata(path)?;
+    ensure!(metadata.is_dir(), "Git common directory is not a directory");
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+fn require_registered_worktree(cwd: &Path, listing: &[u8]) -> Result<()> {
+    let expected = cwd.to_str().context("unsupported worktree path")?;
+    let mut fields = listing.split(|&byte| byte == 0);
+    ensure!(
+        fields.any(|line| line.strip_prefix(b"worktree ") == Some(expected.as_bytes()))
+            && !fields
+                .take_while(|line| !line.is_empty())
+                .any(|line| line == b"bare" || line.starts_with(b"prunable ")),
+        ObservationLoss::Evidence("cwd is not a registered worktree")
+    );
+    Ok(())
+}
 
 fn git_common(cwd: &Path) -> Result<PathBuf> {
     let bytes = git(

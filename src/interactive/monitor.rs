@@ -906,6 +906,7 @@ mod tests {
                 guest_mounts: vec![],
                 excluded_handoff_mount: PathBuf::from("/handoffs"),
                 git_common: None,
+                repository_trust_scope_verified: false,
                 limactl: PathBuf::new(),
                 lima_home: PathBuf::new(),
                 instance: "unused".into(),
