@@ -24,7 +24,7 @@ Keep the schema small. Enforce unique scheduled occurrences by routine and absol
 
 `src/store.rs` accepts validated, complete definition records and a canonical Git common directory supplied by the caller. It opens only the private database. The source generation protects a claim against a concurrent redeploy between reading the definition and dispatch. A schedule or timezone change resets the activation cutoff, not the handled-tick high-water mark. Manual claims leave both unchanged.
 
-A claim pins the definition before rendering. Only a successful `authorize_launch` grants permission for the initial external launch; a prior intent is not reusable. On restart, reconcile `unsettled` assignments before scheduling. The store persists ordered evidence, finalization and notification attempts, but does not judge guest correlation, liveness, render prompts, send notifications or start sessions.
+The scheduler renders from the cached deployed definition, then rechecks wall time under the SQLite writer lock and checks generation, activation, checkpoint and overlap in the same transaction. A renderable start commits the claim and prompt digest/intent together. A failed render claims and records failure without authorizing launch. The lower-level store also supports separate claim and `authorize_launch` operations; in either case, only a newly committed intent permits the initial launch. On restart, reconcile `unsettled` assignments before scheduling. The store persists ordered evidence, finalization and notification attempts, but does not judge guest correlation or liveness, render prompts, send notifications or start sessions.
 
 ## Trust boundaries
 

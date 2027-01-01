@@ -73,6 +73,7 @@ pub struct Definition {
     /// `None` for interactive routines, a positive limit for headless work.
     pub timeout: Option<Duration>,
     pub body: String,
+    pub(crate) markdown: String,
 }
 
 #[derive(Deserialize)]
@@ -178,6 +179,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Definition> {
         )?,
         timeout,
         body: body.into(),
+        markdown: markdown.into(),
     })
 }
 

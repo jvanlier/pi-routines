@@ -1,0 +1,385 @@
+//! Single-owner scheduling loop. No service, guest runner or clock override is installed here.
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::mpsc::{Receiver, RecvTimeoutError, Sender},
+    time::{Duration, SystemTime},
+};
+
+use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    calendar::{latest_tick, next_tick, parse_at, parse_schedule},
+    definition::{Definition, RoutineId, parse},
+    render::{PreparedPrompt, prepare_manual, prepare_scheduled},
+    source::read_committed,
+    store::{
+        self, Claim, DeployedRoutine, DeploymentChanges, EventKind, Evidence, Status, Store,
+        Trigger,
+    },
+};
+
+const WALL_GUARD: Duration = Duration::from_secs(60);
+
+pub enum Event {
+    Deploy {
+        alias: String,
+        checkout: PathBuf,
+        reply: Sender<Result<DeploymentChanges>>,
+    },
+    Manual {
+        id: RoutineId,
+        at: Option<String>,
+        reply: Sender<Result<ManualOutcome>>,
+    },
+    Wake,
+    Shutdown,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ManualOutcome {
+    HandedOff(i64),
+    Blocked(i64),
+    Failed(i64),
+}
+
+pub struct Launch<'a> {
+    pub execution: i64,
+    pub id: &'a RoutineId,
+    pub definition: &'a Definition,
+    pub prompt: &'a PreparedPrompt,
+}
+
+pub enum LaunchFailure {
+    /// The adapter can prove that no external work started.
+    NotStarted,
+    /// Work might have started; keep the routine excluded until reconciled.
+    Uncertain,
+}
+
+pub trait Launcher {
+    /// Hand off one assignment without waiting for its work or reporting success.
+    /// This is called only after a fresh durable intent; do not retry it.
+    fn launch(&mut self, launch: Launch<'_>) -> std::result::Result<(), LaunchFailure>;
+}
+
+struct Timer {
+    row: DeployedRoutine,
+    definition: Definition,
+    due: DateTime<Utc>,
+}
+
+impl Timer {
+    fn load(row: DeployedRoutine) -> Result<(RoutineId, Self)> {
+        let id = RoutineId::new(&row.source, &row.definition.name)?;
+        let definition = parse(row.definition.body.as_bytes())
+            .with_context(|| format!("{id}: deployed definition"))?;
+        ensure!(
+            definition.schedule == parse_schedule(&row.definition.schedule)?
+                && definition.timezone.name() == row.definition.timezone,
+            "{id}: deployed schedule metadata does not match definition"
+        );
+        let floor = row
+            .checkpoint
+            .unwrap_or(row.activated_at)
+            .max(row.activated_at);
+        let floor = DateTime::from_timestamp(floor, 0).context("invalid schedule checkpoint")?;
+        let due = next_tick(&definition, floor).with_context(|| format!("{id}: next tick"))?;
+        Ok((
+            id,
+            Self {
+                row,
+                definition,
+                due,
+            },
+        ))
+    }
+}
+
+/// The scheduler exclusively owns the store and applies control events serially.
+/// Dropping all event senders or sending Shutdown exits the loop.
+/// Live lifecycle monitoring and evidence-based reattachment are separate milestones.
+/// Startup or scheduled state errors stop the loop rather than dispatching from
+/// untrusted state. Control request errors are returned to their caller.
+pub fn run(store: Store, mut launcher: impl Launcher, events: Receiver<Event>) -> Result<()> {
+    Engine::load(store, || SystemTime::now().into())?
+        .drive(&mut launcher, |timeout| events.recv_timeout(timeout))
+}
+
+struct Engine<C> {
+    store: Store,
+    now: C,
+    timers: BTreeMap<RoutineId, Timer>,
+}
+
+impl<C: Fn() -> DateTime<Utc>> Engine<C> {
+    fn load(mut store: Store, now: C) -> Result<Self> {
+        let timers = store
+            .routines()?
+            .into_iter()
+            .map(Timer::load)
+            .collect::<Result<_>>()?;
+        // Finalize only proven pre-intent loss. Preserve active work that may
+        // have started for later evidence-based recovery; it still excludes
+        // conflicting launches. No existing claim is replayed.
+        for execution in store.unsettled()? {
+            if execution.intent_at.is_some() {
+                continue;
+            }
+            let to = if execution.status == Status::Stopping {
+                Status::Cancelled
+            } else {
+                Status::Failed
+            };
+            let sequence = store
+                .events(execution.id)?
+                .last()
+                .map_or(1, |event| event.sequence + 1);
+            store.record(
+                execution.id,
+                Evidence {
+                    sequence,
+                    turn: None,
+                    at: now().timestamp(),
+                    kind: EventKind::Transition {
+                        to,
+                        unresolved: false,
+                    },
+                    detail: "restart: no launch intent",
+                },
+            )?;
+        }
+        Ok(Self { store, now, timers })
+    }
+
+    fn drive(
+        &mut self,
+        launcher: &mut impl Launcher,
+        mut wait: impl FnMut(Duration) -> std::result::Result<Event, RecvTimeoutError>,
+    ) -> Result<()> {
+        loop {
+            self.dispatch_due(launcher)?;
+            match wait(self.timeout()) {
+                Ok(Event::Deploy {
+                    alias,
+                    checkout,
+                    reply,
+                }) => {
+                    let _ = reply.send(self.deploy(&alias, &checkout));
+                }
+                Ok(Event::Manual { id, at, reply }) => {
+                    let _ = reply.send(self.manual(launcher, &id, at.as_deref()));
+                }
+                Ok(Event::Wake) | Err(RecvTimeoutError::Timeout) => {}
+                Ok(Event::Shutdown) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+        }
+    }
+
+    fn timeout(&self) -> Duration {
+        let now = (self.now)();
+        self.timers
+            .values()
+            .map(|timer| (timer.due - now).to_std().unwrap_or_default())
+            .min()
+            .unwrap_or(WALL_GUARD)
+            .min(WALL_GUARD)
+    }
+
+    fn deploy(&mut self, alias: &str, checkout: &Path) -> Result<DeploymentChanges> {
+        let candidate = read_committed(alias, checkout)?;
+        let routines: Vec<_> = candidate
+            .definitions
+            .into_iter()
+            .map(|(id, definition)| {
+                let schedule = self
+                    .timers
+                    .get(&id)
+                    .filter(|old| old.definition.schedule == definition.schedule)
+                    .map_or_else(
+                        || definition.schedule.to_string(),
+                        |old| old.row.definition.schedule.clone(),
+                    );
+                store::Definition {
+                    name: id.name().into(),
+                    schedule,
+                    timezone: definition.timezone.to_string(),
+                    body: definition.markdown,
+                }
+            })
+            .collect();
+        let (changes, replacement) = self.store.deploy_prepared(
+            store::Snapshot {
+                alias,
+                repository: &candidate.common_dir,
+                revision: &candidate.revision,
+                routines: &routines,
+            },
+            || (self.now)().timestamp(),
+            |rows| {
+                rows.into_iter()
+                    .map(Timer::load)
+                    .collect::<Result<Vec<_>>>()
+            },
+        )?;
+        self.timers.retain(|id, _| id.source() != alias);
+        self.timers.extend(replacement);
+        Ok(changes)
+    }
+
+    fn dispatch_due(&mut self, launcher: &mut impl Launcher) -> Result<()> {
+        for (id, timer) in &mut self.timers {
+            let mut now = (self.now)();
+            while timer.due <= now {
+                let tick = latest_tick(&timer.definition, now)?;
+                let next = next_tick(&timer.definition, tick)?;
+                let stale = |at: DateTime<Utc>| {
+                    (at - tick)
+                        .to_std()
+                        .is_ok_and(|age| age > timer.definition.max_lateness)
+                };
+                let prepared = !stale(now);
+                let prompt = prepared
+                    .then(|| prepare_scheduled(&timer.definition, tick).ok())
+                    .flatten();
+                let digest = prompt.as_ref().map(prompt_digest);
+                // Recheck after rendering and acquiring the writer lock. If
+                // the chosen tick changed, discard it instead of consuming it.
+                let claim = self.store.claim_prepared(
+                    store_id(id),
+                    timer.row.generation,
+                    digest.as_deref(),
+                    || {
+                        now = (self.now)();
+                        let stale = stale(now);
+                        (tick <= now && now < next && (prepared || stale)).then_some((
+                            Trigger::Scheduled {
+                                tick: tick.timestamp(),
+                                stale,
+                            },
+                            now.timestamp(),
+                        ))
+                    },
+                )?;
+                let Some(claim) = claim else { continue };
+                timer.due = next;
+                if let Claim::Claimed(execution) = claim {
+                    hand_off(
+                        &mut self.store,
+                        launcher,
+                        id,
+                        timer,
+                        execution,
+                        prompt.as_ref(),
+                        now,
+                    )?;
+                }
+                // One decision per routine per pass. The event loop rechecks
+                // time immediately if the next deadline is already due.
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn manual(
+        &mut self,
+        launcher: &mut impl Launcher,
+        id: &RoutineId,
+        at: Option<&str>,
+    ) -> Result<ManualOutcome> {
+        let invoked_at = (self.now)();
+        let timer = self.timers.get(id).context("routine is not deployed")?;
+        let reference = at
+            .map(|at| parse_at(at, timer.definition.timezone))
+            .transpose()?
+            .unwrap_or(invoked_at);
+        let prompt = prepare_manual(&timer.definition, reference, None).ok();
+        let digest = prompt.as_ref().map(prompt_digest);
+        let mut now = invoked_at;
+        let claim = self.store.claim_prepared(
+            store_id(id),
+            timer.row.generation,
+            digest.as_deref(),
+            || {
+                now = (self.now)();
+                Some((
+                    Trigger::Manual {
+                        reference_at: reference.timestamp(),
+                    },
+                    now.timestamp(),
+                ))
+            },
+        )?;
+        match claim {
+            Some(Claim::Blocked(id)) => Ok(ManualOutcome::Blocked(id)),
+            Some(Claim::Claimed(execution)) => hand_off(
+                &mut self.store,
+                launcher,
+                id,
+                timer,
+                execution,
+                prompt.as_ref(),
+                now,
+            ),
+            _ => unreachable!("manual claims cannot consume a tick"),
+        }
+    }
+}
+
+fn store_id(id: &RoutineId) -> store::RoutineId<'_> {
+    store::RoutineId {
+        source: id.source(),
+        name: id.name(),
+    }
+}
+
+fn prompt_digest(prompt: &PreparedPrompt) -> String {
+    format!("sha256:{:x}", Sha256::digest(prompt.prompt.as_bytes()))
+}
+
+fn hand_off(
+    store: &mut Store,
+    launcher: &mut impl Launcher,
+    id: &RoutineId,
+    timer: &Timer,
+    execution: i64,
+    prompt: Option<&PreparedPrompt>,
+    now: DateTime<Utc>,
+) -> Result<ManualOutcome> {
+    let (detail, unresolved) = match prompt {
+        Some(prompt) => {
+            match launcher.launch(Launch {
+                execution,
+                id,
+                definition: &timer.definition,
+                prompt,
+            }) {
+                Ok(()) => return Ok(ManualOutcome::HandedOff(execution)),
+                Err(LaunchFailure::NotStarted) => ("launcher confirmed non-start", false),
+                Err(LaunchFailure::Uncertain) => ("launcher could not confirm non-start", true),
+            }
+        }
+        None => ("prompt preparation failed", false),
+    };
+    store.record(
+        execution,
+        Evidence {
+            sequence: 1,
+            turn: None,
+            at: now.timestamp(),
+            kind: EventKind::Transition {
+                to: Status::Failed,
+                unresolved,
+            },
+            detail,
+        },
+    )?;
+    Ok(ManualOutcome::Failed(execution))
+}
+
+#[cfg(test)]
+mod tests;
