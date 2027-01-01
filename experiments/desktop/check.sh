@@ -31,18 +31,22 @@ for fixture in "$first" "$second"; do
     [ "$(git_read -C "$fixture/main" status --porcelain)" = '' ]
     [ "$(git_read -C "$fixture/main" remote)" = '' ]
     [ "$(git_read --git-dir="$fixture/.git" for-each-ref --format='%(refname:short)')" = main ]
-    for route in argv task; do
+    [ "$(git_read -C "$fixture/main" config --local core.hooksPath)" = /dev/null ]
+    for route in argv task task-boundary; do
         [ "$(head -n 1 "$fixture/prompts/$route.txt")" = "--desktop-$token-$route" ]
         grep -Fqx 'This synthetic text includes "double quotes", a '\''single quote'\'', and literal $HOME.' \
             "$fixture/prompts/$route.txt"
         [ "$(tail -n 1 "$fixture/prompts/$route.txt")" = 'Do not call tools. Reply with the execution marker on line one.' ]
         [ "$(wc -l < "$fixture/prompts/$route.txt" | tr -d ' ')" = 2 ]
+    done
+    for route in argv task; do
         [ "$(head -c 1 "$fixture/prompts/$route-skill.txt")" = / ]
         grep -Fq "/skill:desktop-fixture desktop-$token-$route-skill" "$fixture/prompts/$route-skill.txt"
     done
     for branch in move-a move-b; do
         grep -Fqx "Execution marker: desktop-$token-$branch" "$fixture/prompts/$branch.txt"
-        grep -Fq "wt switch --no-cd --create $branch. Invoke move_to_worktree for $branch." "$fixture/prompts/$branch.txt"
+        grep -Fq "wt switch --no-cd --no-hooks --create $branch --path ../$branch. Invoke move_to_worktree for $branch." \
+            "$fixture/prompts/$branch.txt"
     done
 done
 printf '%s\n' 'Desktop fixture smoke check passed (offline only).'
