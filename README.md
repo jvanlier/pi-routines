@@ -2,7 +2,7 @@
 
 A personal scheduler for PiVM on macOS. One native Rust daemon tracks schedules in SQLite, launches interactive sessions in Herdr Desktop or runs headless, and notifies you when a task needs attention.
 
-**Not a running scheduler yet.** The executable exits without doing anything. The library includes durable SQLite state; the usage examples below describe the design.
+**Not a running scheduler yet.** `pi-routines render FILE [--at TIME]` previews a local prompt without launching anything. The library includes calendar queries, prompt preparation and durable SQLite state; the deployment examples below describe the design.
 
 ## Local development
 
