@@ -617,8 +617,89 @@ fn migration_version_survives_reopen_and_future_schema_is_rejected() {
     let version = conn
         .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, MIGRATIONS.len() as i64);
     drop(f.open());
-    conn.pragma_update(None, "user_version", 4).unwrap();
-    assert!(matches!(Store::open(&f.db), Err(Error::SchemaVersion(4))));
+    let future = version + 1;
+    conn.pragma_update(None, "user_version", future).unwrap();
+    assert!(matches!(Store::open(&f.db), Err(Error::SchemaVersion(found)) if found == future));
+}
+
+#[test]
+fn both_version_three_histories_upgrade_without_losing_evidence() {
+    let context = RenderContext {
+        scheduled_at: "2026-07-13T09:00:00.123456789+02:00".into(),
+        scheduled_date: "2026-07-13".into(),
+        scheduled_week: "2026-W29".into(),
+        previous_scheduled_at: "2026-07-13T09:00:00+02:00".into(),
+        timezone: "Europe/Amsterdam".into(),
+    };
+    for desktop_draft in [false, true] {
+        let f = Fixture::new();
+        let conn = Connection::open(&f.db).unwrap();
+        for sql in &MIGRATIONS[..2] {
+            conn.execute_batch(sql).unwrap();
+        }
+        let original_v3 = if desktop_draft { 3 } else { 2 };
+        conn.execute_batch(MIGRATIONS[original_v3]).unwrap();
+        conn.pragma_update(None, "user_version", 3).unwrap();
+        conn.execute_batch("INSERT INTO sources VALUES ('fixture', X'2f66', 'revision', 1);
+            INSERT INTO executions (source, name, revision, definition, schedule, timezone, reference_at, claimed_at, status, intent_at, prompt_digest, terminal_ref)
+            VALUES ('fixture', 'journal', 'revision', 'synthetic', '* * * * *', 'UTC', 120, 123, 0, 123, 'digest', 'terminal');").unwrap();
+        if desktop_draft {
+            conn.execute("UPDATE executions SET wrapper_redeemed = 1", [])
+                .unwrap();
+        } else {
+            conn.execute(
+                "UPDATE executions SET render_context = ?1",
+                [serde_json::to_string(&context).unwrap()],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let mut store = f.open();
+        let row = store.execution(1).unwrap().unwrap();
+        assert_eq!(
+            row.render_context.as_ref(),
+            (!desktop_draft).then_some(&context)
+        );
+        assert_eq!(row.prompt_digest.as_deref(), Some("digest"));
+        assert_eq!(row.terminal_ref.as_deref(), Some("terminal"));
+        assert_eq!(
+            store.redeem_wrapper(1, "digest", "terminal").unwrap(),
+            !desktop_draft
+        );
+        drop(store);
+        let mut reopened = f.open();
+        assert!(!reopened.redeem_wrapper(1, "digest", "terminal").unwrap());
+        let version = reopened
+            .0
+            .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap();
+        assert_eq!(version, MIGRATIONS.len() as i64);
+    }
+}
+
+#[test]
+fn legacy_intent_migrates_without_inventing_render_context() {
+    let f = Fixture::new();
+    let conn = Connection::open(&f.db).unwrap();
+    conn.execute_batch(include_str!("001.sql")).unwrap();
+    conn.execute_batch(include_str!("002.sql")).unwrap();
+    conn.pragma_update(None, "user_version", 2).unwrap();
+    conn.execute_batch("INSERT INTO sources VALUES ('fixture', X'2f66', 'revision', 1);
+        INSERT INTO executions (source, name, revision, definition, schedule, timezone, reference_at, claimed_at, status, intent_at, prompt_digest)
+        VALUES ('fixture', 'journal', 'revision', 'synthetic', '* * * * *', 'UTC', 120, 123, 0, 123, 'legacy-digest');").unwrap();
+    drop(conn);
+
+    let mut store = f.open();
+    let row = store.execution(1).unwrap().unwrap();
+    assert_eq!(row.reference_at, 120);
+    assert_eq!(row.prompt_digest.as_deref(), Some("legacy-digest"));
+    assert_eq!(row.render_context, None);
+    assert!(
+        !store
+            .authorize_launch(1, "replacement-digest", 124)
+            .unwrap()
+    );
 }

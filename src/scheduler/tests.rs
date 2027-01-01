@@ -11,6 +11,7 @@ use rusqlite::Connection;
 use tempfile::TempDir;
 
 use super::*;
+use crate::store::Evidence;
 
 fn time(at: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(at).unwrap().to_utc()
@@ -59,6 +60,7 @@ impl Harness {
                 db,
                 calls: vec![],
                 failure: None,
+                deferrals: vec![],
             },
         }
     }
@@ -118,6 +120,7 @@ struct FakeLauncher {
     db: PathBuf,
     calls: Vec<Call>,
     failure: Option<LaunchFailure>,
+    deferrals: Vec<(String, DateTime<Utc>, DateTime<Utc>)>,
 }
 
 impl Launcher for FakeLauncher {
@@ -129,6 +132,7 @@ impl Launcher for FakeLauncher {
         assert_eq!(row.status, Status::Starting);
         assert!(row.intent_at.is_some());
         assert_eq!(row.prompt_digest, Some(prompt_digest(launch.prompt)));
+        assert_eq!(row.render_context.as_ref(), Some(&launch.prompt.context));
         assert_eq!(row.source, launch.id.source());
         assert_eq!(row.definition.name, launch.id.name());
         self.calls.push(Call {
@@ -136,7 +140,35 @@ impl Launcher for FakeLauncher {
             execution: launch.execution,
             prompt: launch.prompt.prompt.clone(),
         });
-        self.failure.take().map_or(Ok(()), Err)
+        if let Some(failure) = self.failure.take() {
+            // Some adapters can record evidence before reporting handoff failure.
+            let mut store = store;
+            store
+                .record(
+                    launch.execution,
+                    Evidence {
+                        sequence: 1,
+                        turn: None,
+                        at: row.intent_at.unwrap(),
+                        kind: EventKind::Observation("synthetic_handoff"),
+                        detail: "synthetic observation before returning failure",
+                    },
+                )
+                .unwrap();
+            Err(failure)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn schedule_deferred(
+        &mut self,
+        id: &RoutineId,
+        checkpoint: DateTime<Utc>,
+        resumes_at: DateTime<Utc>,
+    ) {
+        self.deferrals
+            .push((id.to_string(), checkpoint, resumes_at));
     }
 }
 
@@ -531,6 +563,24 @@ fn deploy_replaces_only_its_source_and_new_files_start_at_next_tick() {
     let generation = engine.timers[&untouched].row.generation;
     let deadline = engine.timers[&untouched].due;
 
+    fs::write(
+        a.join("routines/impossible.md"),
+        routine("0 9 31 2 *", "UTC", "15m", "never fires"),
+    )
+    .unwrap();
+    git(&a, &["add", "routines/impossible.md"]);
+    git(&a, &["commit", "-m", "Add an impossible schedule"]);
+    assert!(
+        engine
+            .deploy("a", &a)
+            .unwrap_err()
+            .to_string()
+            .contains("a:impossible: next tick")
+    );
+    assert_eq!(engine.store.routines().unwrap().len(), 2);
+    assert_eq!(engine.timers[&untouched].due, deadline);
+
+    git(&a, &["rm", "routines/impossible.md"]);
     git(&a, &["mv", "routines/journal.md", "routines/new.md"]);
     git(&a, &["commit", "-m", "Rename fixture routine"]);
     h.clock.set("2026-07-13T09:00:00Z");
@@ -593,7 +643,11 @@ fn lost_launch_reply_and_failed_failure_record_keep_only_that_routine_excluded()
     let mut engine = h.start();
     engine.deploy("a", &repo).unwrap();
     let conn = Connection::open(&h.db).unwrap();
-    conn.execute_batch("CREATE TRIGGER reject_event BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'fixture'); END;").unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER reject_event BEFORE INSERT ON events
+        WHEN NEW.kind = 'failed_unresolved' BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+    )
+    .unwrap();
 
     // The fake receives the prompt (after checking committed intent), but the
     // response is lost and the scheduler cannot persist its uncertainty either.
@@ -604,6 +658,12 @@ fn lost_launch_reply_and_failed_failure_record_keep_only_that_routine_excluded()
     let execution = h.launcher.calls[0].execution;
     assert_eq!(h.history()[0].status, Status::Starting);
     assert!(h.history()[0].terminal_ref.is_none());
+    let evidence = engine.store.events(execution).unwrap();
+    assert_eq!(evidence.len(), 1);
+    assert_eq!(
+        (evidence[0].sequence, evidence[0].kind.as_str()),
+        (1, "observation")
+    );
     drop(engine);
     conn.execute_batch("DROP TRIGGER reject_event").unwrap();
 
@@ -626,6 +686,140 @@ fn lost_launch_reply_and_failed_failure_record_keep_only_that_routine_excluded()
 }
 
 #[test]
+fn scheduled_and_manual_render_failures_keep_sanitized_evidence() {
+    let mut h = Harness::new("2026-07-13T08:59:00Z");
+    let repo = h.repo("a");
+    let header = routine("0 9 * * *", "UTC", "15m", "fixture");
+    let (header, _) = header.rsplit_once("+++\n").unwrap();
+    commit(
+        &repo,
+        &format!("{header}+++\nsynthetic-private-prompt\n{{{{ missing_name }}}}"),
+    );
+    let mut engine = h.start();
+    engine.deploy("a", &repo).unwrap();
+    h.pass(&mut engine, "2026-07-13T09:00:00Z", Event::Wake);
+    let outcome = engine
+        .manual(&mut h.launcher, &"a:journal".parse().unwrap(), None)
+        .unwrap();
+    let ManualOutcome::Failed(manual) = outcome else {
+        panic!("expected a render failure")
+    };
+    assert!(h.launcher.calls.is_empty());
+    let rows = h.history();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].id, manual);
+    assert!(rows[0].tick.is_some());
+    assert!(rows[1].tick.is_none());
+    for row in rows {
+        assert_eq!(row.status, Status::Failed);
+        assert_eq!(row.intent_at, None);
+        let events = engine.store.events(row.id).unwrap();
+        assert_eq!(
+            events[0].detail,
+            "journal.md:8: undefined variable `missing_name`"
+        );
+    }
+    // Runtime error details can carry a literal: never archive the engine's full error.
+    commit(
+        &repo,
+        &format!("{header}+++\n{{{{ 'synthetic-private-value' | int }}}}"),
+    );
+    engine.deploy("a", &repo).unwrap();
+    let outcome = engine
+        .manual(&mut h.launcher, &"a:journal".parse().unwrap(), None)
+        .unwrap();
+    let ManualOutcome::Failed(manual) = outcome else {
+        panic!("expected a value error")
+    };
+    let events = engine.store.events(manual).unwrap();
+    assert!(
+        events[0]
+            .detail
+            .starts_with("journal.md:7: prompt rendering failed")
+    );
+    assert!(!events[0].detail.contains("synthetic-private-value"));
+    assert!(h.launcher.calls.is_empty());
+}
+
+#[test]
+fn exact_manual_context_survives_reopen_including_subseconds() {
+    let mut h = Harness::new("2026-07-13T08:59:00Z");
+    let repo = h.repo("a");
+    commit(
+        &repo,
+        &routine("0 9 * * *", "Europe/Amsterdam", "15m", "fixture"),
+    );
+    let mut engine = h.start();
+    engine.deploy("a", &repo).unwrap();
+    let reference = "2026-07-13T09:00:00.123456789+02:00";
+    let outcome = engine
+        .manual(
+            &mut h.launcher,
+            &"a:journal".parse().unwrap(),
+            Some(reference),
+        )
+        .unwrap();
+    let ManualOutcome::HandedOff(execution) = outcome else {
+        panic!("expected launch")
+    };
+    drop(engine);
+    let store = Store::open(&h.db).unwrap();
+    let row = store.execution(execution).unwrap().unwrap();
+    assert_eq!(row.reference_at, time(reference).timestamp());
+    let context = row.render_context.unwrap();
+    assert_eq!(context.scheduled_at, reference);
+    assert_eq!(context.previous_scheduled_at, "2026-07-13T09:00:00+02:00");
+    assert_eq!(context.scheduled_date, "2026-07-13");
+    assert_eq!(context.scheduled_week, "2026-W29");
+    assert_eq!(context.timezone, "Europe/Amsterdam");
+    assert_eq!(h.launcher.calls.len(), 1);
+}
+
+#[test]
+fn forward_jump_checkpoint_warns_after_reversal_and_never_rewinds() {
+    let mut h = Harness::new("2026-07-13T08:59:00Z");
+    let repo = h.repo("a");
+    weekday(&repo);
+    let mut engine = h.start();
+    engine.deploy("a", &repo).unwrap();
+    let jumped = "2026-07-16T09:00:00Z";
+    let resumes_at = "2026-07-17T09:00:00Z";
+    h.launcher.failure = Some(LaunchFailure::NotStarted);
+    h.pass(&mut engine, jumped, Event::Wake);
+    assert_eq!(h.launcher.calls.len(), 1);
+    assert!(h.launcher.deferrals.is_empty());
+
+    let corrected = "2026-07-13T09:00:00Z";
+    h.pass(&mut engine, corrected, Event::Wake);
+    h.pass(&mut engine, "2026-07-14T09:00:00Z", Event::Wake);
+    let deferral = ("a:journal".into(), time(jumped), time(resumes_at));
+    assert_eq!(
+        h.launcher.deferrals.as_slice(),
+        std::slice::from_ref(&deferral)
+    );
+    assert_eq!(h.launcher.calls.len(), 1);
+    drop(engine);
+    let mut engine = h.start();
+    h.pass(&mut engine, "2026-07-15T09:00:00Z", Event::Wake);
+    assert_eq!(h.launcher.deferrals, [deferral.clone(), deferral]);
+    assert_eq!(
+        engine.store.routines().unwrap()[0].checkpoint,
+        Some(time(jumped).timestamp())
+    );
+    h.pass(&mut engine, jumped, Event::Wake);
+    assert_eq!(h.launcher.calls.len(), 1);
+    h.pass(&mut engine, resumes_at, Event::Wake);
+    assert_eq!(h.launcher.calls.len(), 2);
+    assert_history(
+        &h,
+        &[
+            (Status::Failed, Some(jumped)),
+            (Status::Starting, Some(resumes_at)),
+        ],
+    );
+}
+
+#[test]
 fn launch_failures_and_pre_intent_loss_do_not_replay() {
     let mut h = Harness::new("2026-07-13T08:00:00Z");
     let repo = h.repo("a");
@@ -636,6 +830,14 @@ fn launch_failures_and_pre_intent_loss_do_not_replay() {
     h.pass(&mut engine, "2026-07-13T09:00:00Z", Event::Wake);
     assert_eq!(h.launcher.calls.len(), 1);
     assert!(!h.history()[0].unresolved);
+    let evidence = engine.store.events(h.launcher.calls[0].execution).unwrap();
+    assert_eq!(
+        evidence
+            .iter()
+            .map(|event| (event.sequence, event.kind.as_str()))
+            .collect::<Vec<_>>(),
+        [(1, "observation"), (2, "failed")]
+    );
     drop(engine);
     let mut engine = h.start();
     h.pass(&mut engine, "2026-07-13T09:01:00Z", Event::Wake);

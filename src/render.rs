@@ -4,15 +4,15 @@ use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Datelike, SecondsFormat, Utc};
-use minijinja::{Environment, UndefinedBehavior};
-use serde::Serialize;
+use minijinja::{Environment, ErrorKind, UndefinedBehavior};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     calendar::{latest_tick, parse_at, previous_tick},
     definition::{Definition, validate_file},
 };
 
-#[derive(Debug, Eq, PartialEq, Serialize)]
+#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RenderContext {
     pub scheduled_at: String,
     pub scheduled_date: String,
@@ -75,6 +75,43 @@ pub fn preview_file(
 ) -> Result<PreparedPrompt> {
     let definition = validate_file(path)?;
     prepare_manual(&definition, invoked_at, at).with_context(|| format!("{}", path.display()))
+}
+
+/// Keep engine detail, debug context and source snippets out of durable history.
+/// For a bare undefined variable, the engine span can identify its name safely.
+pub(crate) fn failure_detail(
+    filename_stem: &str,
+    definition: &Definition,
+    error: &anyhow::Error,
+) -> String {
+    // Validated routine IDs contain only ASCII. Bound the evidence even for
+    // callers with a synthetic ID longer than a filesystem filename.
+    let stem = &filename_stem[..filename_stem.len().min(255)];
+    let Some(error) = error.downcast_ref::<minijinja::Error>() else {
+        return format!("{stem}.md: could not calculate prompt context");
+    };
+    let mut location = format!("{stem}.md");
+    if let Some(line) = error.line()
+        && let Some(header) = definition.markdown.strip_suffix(&definition.body)
+    {
+        let header_lines = header.bytes().filter(|&byte| byte == b'\n').count();
+        location.push_str(&format!(":{}", header_lines + line));
+    }
+    let kind = error.kind();
+    if kind == ErrorKind::UndefinedError
+        && let Some(name) = error.range().and_then(|span| definition.body.get(span))
+        && name.len() <= 64
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return format!("{location}: undefined variable `{name}`");
+    }
+    format!("{location}: prompt rendering failed ({kind})")
 }
 
 fn render_at(definition: &Definition, reference: DateTime<Utc>) -> Result<PreparedPrompt> {

@@ -1,2 +1,3 @@
-ALTER TABLE executions ADD COLUMN wrapper_redeemed INTEGER NOT NULL DEFAULT 0
-    CHECK (wrapper_redeemed IN (0, 1) AND (wrapper_redeemed = 0 OR intent_at IS NOT NULL));
+-- Legacy intents did not archive render inputs; NULL does not imply a rounded cutoff.
+ALTER TABLE executions ADD COLUMN render_context TEXT
+    CHECK (render_context IS NULL OR (intent_at IS NOT NULL AND json_valid(render_context)));

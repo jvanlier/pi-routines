@@ -5,7 +5,7 @@ mod channel;
 pub use channel::Channel;
 use channel::{Report, TURNS};
 
-use super::{EventKind, Evidence, Status, Store, read_execution};
+use super::{EventKind, Status, Store, read_execution};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, params};
 use serde::{Deserialize, Serialize};
@@ -654,11 +654,6 @@ impl Store {
         );
         state.advance(input.at, input.signal.lost_evidence());
         let decision = state.observe(status, channel, &input)?;
-        let sequence = tx.query_row(
-            "SELECT COALESCE(MAX(sequence), 0) + 1 FROM events WHERE execution = ?1",
-            [id],
-            |r| r.get(0),
-        )?;
         let turn = match input.signal {
             Signal::Start(turn) | Signal::End { turn, .. } | Signal::ResultReady(turn) => {
                 Some(i64::from(turn))
@@ -672,16 +667,13 @@ impl Store {
             },
             _ => EventKind::Observation("outcome"),
         };
-        Self::stage_record(
+        Self::stage_next(
             &tx,
             id,
-            Evidence {
-                sequence,
-                turn,
-                at: input.at,
-                kind,
-                detail: decision.detail,
-            },
+            turn,
+            input.at,
+            kind,
+            decision.detail,
             matches!(input.signal, Signal::TrustResume),
         )?;
         tx.execute(

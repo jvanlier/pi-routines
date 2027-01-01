@@ -77,4 +77,6 @@ On reconciliation consider only the most recent tick at or before now. Use an ab
 | Wednesday digest missed, Thursday 08:30              | Wednesday 18:00 cutoff, not Thursday                |
 | Both Wednesday and Thursday missed, Thursday 18:30   | Thursday only                                       |
 
+If the clock jumps forward and the scheduler consumes a future tick, correcting the clock does not rewind that routine's checkpoint. The scheduler reports the qualified ID, checkpoint and earliest next eligible tick when it sees wall time behind the checkpoint. Automatic scheduling waits for a tick beyond that checkpoint; a deliberate manual run is still possible if no assignment blocks it.
+
 Before enabling real schedules, test first discovery (including newly added files), edits around a tick, backward clock changes and both Amsterdam DST transitions. First deployment and schedule/timezone changes start with the next tick after activation; unchanged schedules retain checkpoints. For DST, skip nonexistent wall times and run a repeated wall time once, at its earlier instant. Preserve established schedules across restarts. Confirm chosen cron library behaviour rather than assuming it.

@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeMap,
+    io::{Write, stderr},
     path::{Path, PathBuf},
     sync::mpsc::{Receiver, RecvTimeoutError, Sender},
     time::{Duration, SystemTime},
@@ -14,12 +15,9 @@ use sha2::{Digest, Sha256};
 use crate::{
     calendar::{latest_tick, next_tick, parse_at, parse_schedule},
     definition::{Definition, RoutineId, parse},
-    render::{PreparedPrompt, prepare_manual, prepare_scheduled},
+    render::{PreparedPrompt, failure_detail, prepare_manual, prepare_scheduled},
     source::read_committed,
-    store::{
-        self, Claim, DeployedRoutine, DeploymentChanges, EventKind, Evidence, Status, Store,
-        Trigger,
-    },
+    store::{self, Claim, DeployedRoutine, DeploymentChanges, EventKind, Status, Store, Trigger},
 };
 
 const WALL_GUARD: Duration = Duration::from_secs(60);
@@ -64,12 +62,27 @@ pub trait Launcher {
     /// Hand off one assignment without waiting for its work or reporting success.
     /// This is called only after a fresh durable intent; do not retry it.
     fn launch(&mut self, launch: Launch<'_>) -> std::result::Result<(), LaunchFailure>;
+
+    /// Wall time is behind an already consumed tick; automatic runs cannot
+    /// resume before the next tick above that checkpoint.
+    fn schedule_deferred(
+        &mut self,
+        id: &RoutineId,
+        checkpoint: DateTime<Utc>,
+        resumes_at: DateTime<Utc>,
+    ) {
+        let _ = writeln!(
+            stderr(),
+            "{id}: wall clock is behind consumed tick {checkpoint}; automatic scheduling resumes no earlier than {resumes_at}"
+        );
+    }
 }
 
 struct Timer {
     row: DeployedRoutine,
     definition: Definition,
     due: DateTime<Utc>,
+    reported_future_checkpoint: bool,
 }
 
 impl Timer {
@@ -94,6 +107,7 @@ impl Timer {
                 row,
                 definition,
                 due,
+                reported_future_checkpoint: false,
             },
         ))
     }
@@ -134,22 +148,14 @@ impl<C: Fn() -> DateTime<Utc>> Engine<C> {
             } else {
                 Status::Failed
             };
-            let sequence = store
-                .events(execution.id)?
-                .last()
-                .map_or(1, |event| event.sequence + 1);
-            store.record(
+            store.record_next(
                 execution.id,
-                Evidence {
-                    sequence,
-                    turn: None,
-                    at: now().timestamp(),
-                    kind: EventKind::Transition {
-                        to,
-                        unresolved: false,
-                    },
-                    detail: "restart: no launch intent",
+                now().timestamp(),
+                EventKind::Transition {
+                    to,
+                    unresolved: false,
                 },
+                "restart: no launch intent",
             )?;
         }
         Ok(Self { store, now, timers })
@@ -233,6 +239,19 @@ impl<C: Fn() -> DateTime<Utc>> Engine<C> {
     fn dispatch_due(&mut self, launcher: &mut impl Launcher) -> Result<()> {
         for (id, timer) in &mut self.timers {
             let mut now = (self.now)();
+            let future_checkpoint = timer
+                .row
+                .checkpoint
+                .and_then(|tick| DateTime::from_timestamp(tick, 0))
+                .filter(|&tick| tick > now);
+            if let Some(checkpoint) = future_checkpoint {
+                if !timer.reported_future_checkpoint {
+                    launcher.schedule_deferred(id, checkpoint, timer.due);
+                }
+                timer.reported_future_checkpoint = true;
+                continue;
+            }
+            timer.reported_future_checkpoint = false;
             while timer.due <= now {
                 let tick = latest_tick(&timer.definition, now)?;
                 let next = next_tick(&timer.definition, tick)?;
@@ -242,16 +261,17 @@ impl<C: Fn() -> DateTime<Utc>> Engine<C> {
                         .is_ok_and(|age| age > timer.definition.max_lateness)
                 };
                 let prepared = !stale(now);
-                let prompt = prepared
-                    .then(|| prepare_scheduled(&timer.definition, tick).ok())
-                    .flatten();
-                let digest = prompt.as_ref().map(prompt_digest);
+                let prompt = prepared.then(|| prepare_scheduled(&timer.definition, tick));
+                let rendered = prompt.as_ref().and_then(|attempt| attempt.as_ref().ok());
+                let digest = rendered.map(prompt_digest);
                 // Recheck after rendering and acquiring the writer lock. If
                 // the chosen tick changed, discard it instead of consuming it.
                 let claim = self.store.claim_prepared(
                     store_id(id),
                     timer.row.generation,
-                    digest.as_deref(),
+                    digest
+                        .as_deref()
+                        .zip(rendered.map(|prompt| &prompt.context)),
                     || {
                         now = (self.now)();
                         let stale = stale(now);
@@ -266,6 +286,12 @@ impl<C: Fn() -> DateTime<Utc>> Engine<C> {
                 )?;
                 let Some(claim) = claim else { continue };
                 timer.due = next;
+                if matches!(
+                    claim,
+                    Claim::Claimed(_) | Claim::SkippedOverlap { .. } | Claim::SkippedStale(_)
+                ) {
+                    timer.row.checkpoint = Some(tick.timestamp());
+                }
                 if let Claim::Claimed(execution) = claim {
                     hand_off(
                         &mut self.store,
@@ -273,7 +299,7 @@ impl<C: Fn() -> DateTime<Utc>> Engine<C> {
                         id,
                         timer,
                         execution,
-                        prompt.as_ref(),
+                        prompt.expect("fresh claims have a render attempt"),
                         now,
                     )?;
                 }
@@ -297,13 +323,16 @@ impl<C: Fn() -> DateTime<Utc>> Engine<C> {
             .map(|at| parse_at(at, timer.definition.timezone))
             .transpose()?
             .unwrap_or(invoked_at);
-        let prompt = prepare_manual(&timer.definition, reference, None).ok();
-        let digest = prompt.as_ref().map(prompt_digest);
+        let prompt = prepare_manual(&timer.definition, reference, None);
+        let rendered = prompt.as_ref().ok();
+        let digest = rendered.map(prompt_digest);
         let mut now = invoked_at;
         let claim = self.store.claim_prepared(
             store_id(id),
             timer.row.generation,
-            digest.as_deref(),
+            digest
+                .as_deref()
+                .zip(rendered.map(|prompt| &prompt.context)),
             || {
                 now = (self.now)();
                 Some((
@@ -316,15 +345,9 @@ impl<C: Fn() -> DateTime<Utc>> Engine<C> {
         )?;
         match claim {
             Some(Claim::Blocked(id)) => Ok(ManualOutcome::Blocked(id)),
-            Some(Claim::Claimed(execution)) => hand_off(
-                &mut self.store,
-                launcher,
-                id,
-                timer,
-                execution,
-                prompt.as_ref(),
-                now,
-            ),
+            Some(Claim::Claimed(execution)) => {
+                hand_off(&mut self.store, launcher, id, timer, execution, prompt, now)
+            }
             _ => unreachable!("manual claims cannot consume a tick"),
         }
     }
@@ -347,36 +370,36 @@ fn hand_off(
     id: &RoutineId,
     timer: &Timer,
     execution: i64,
-    prompt: Option<&PreparedPrompt>,
+    prompt: Result<PreparedPrompt>,
     now: DateTime<Utc>,
 ) -> Result<ManualOutcome> {
+    let diagnostic;
     let (detail, unresolved) = match prompt {
-        Some(prompt) => {
+        Ok(prompt) => {
             match launcher.launch(Launch {
                 execution,
                 id,
                 definition: &timer.definition,
-                prompt,
+                prompt: &prompt,
             }) {
                 Ok(()) => return Ok(ManualOutcome::HandedOff(execution)),
                 Err(LaunchFailure::NotStarted) => ("launcher confirmed non-start", false),
                 Err(LaunchFailure::Uncertain) => ("launcher could not confirm non-start", true),
             }
         }
-        None => ("prompt preparation failed", false),
+        Err(error) => {
+            diagnostic = failure_detail(id.name(), &timer.definition, &error);
+            (diagnostic.as_str(), false)
+        }
     };
-    store.record(
+    store.record_next(
         execution,
-        Evidence {
-            sequence: 1,
-            turn: None,
-            at: now.timestamp(),
-            kind: EventKind::Transition {
-                to: Status::Failed,
-                unresolved,
-            },
-            detail,
+        now.timestamp(),
+        EventKind::Transition {
+            to: Status::Failed,
+            unresolved,
         },
+        detail,
     )?;
     Ok(ManualOutcome::Failed(execution))
 }
