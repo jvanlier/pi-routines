@@ -1,0 +1,551 @@
+use std::path::PathBuf;
+use std::sync::Barrier;
+use std::thread;
+
+use super::*;
+
+const ALPHA: RoutineId<'_> = RoutineId {
+    source: "alpha",
+    name: "sample",
+};
+const BETA: RoutineId<'_> = RoutineId {
+    source: "beta",
+    name: "sample",
+};
+const MANUAL: Trigger = Trigger::Manual { reference_at: 20 };
+const TICK: Trigger = Trigger::Scheduled {
+    tick: 20,
+    stale: false,
+};
+
+struct Fixture {
+    root: tempfile::TempDir,
+    db: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("test.db");
+        Self { root, db }
+    }
+
+    fn repo(&self, alias: &str) -> PathBuf {
+        // Both identities have the same basename. Neither path exists.
+        self.root.path().join(alias).join("same.git")
+    }
+
+    fn open(&self) -> Store {
+        Store::open(&self.db).unwrap()
+    }
+
+    fn deploy(
+        &self,
+        store: &mut Store,
+        alias: &str,
+        rev: &str,
+        routines: &[Definition],
+        at: i64,
+    ) -> Result<DeploymentChanges> {
+        store.deploy(
+            Snapshot {
+                alias,
+                repository: &self.repo(alias),
+                revision: rev,
+                routines,
+            },
+            at,
+        )
+    }
+
+    fn seed(&self) -> Store {
+        let mut store = self.open();
+        self.deploy(&mut store, "alpha", "r1", &[definition("original")], 10)
+            .unwrap();
+        self.deploy(&mut store, "beta", "r2", &[definition("independent")], 10)
+            .unwrap();
+        store
+    }
+}
+
+fn definition(body: &str) -> Definition {
+    Definition {
+        name: "sample".into(),
+        body: body.into(),
+        schedule: "0 9 * * *".into(),
+        timezone: "UTC".into(),
+    }
+}
+
+fn claimed(claim: Claim) -> i64 {
+    let Claim::Claimed(id) = claim else {
+        panic!("expected a claim, got {claim:?}")
+    };
+    id
+}
+
+fn transition(sequence: i64, to: Status, unresolved: bool) -> Evidence<'static> {
+    Evidence {
+        sequence,
+        turn: Some(1),
+        at: 24 + sequence,
+        kind: EventKind::Transition { to, unresolved },
+        detail: "synthetic transition",
+    }
+}
+
+#[test]
+fn deploy_is_qualified_atomic_and_idempotent_after_restart() {
+    let f = Fixture::new();
+    let mut store = f.seed();
+    let original = store.routines().unwrap();
+    for (alias, repo, expected) in [
+        ("alpha", "beta", Error::AliasConflict),
+        ("other", "beta", Error::RepositoryConflict),
+    ] {
+        let err = store
+            .deploy(
+                Snapshot {
+                    alias,
+                    repository: &f.repo(repo),
+                    revision: "other",
+                    routines: &[],
+                },
+                20,
+            )
+            .unwrap_err();
+        assert_eq!(
+            std::mem::discriminant(&err),
+            std::mem::discriminant(&expected)
+        );
+    }
+    assert!(matches!(
+        f.deploy(
+            &mut store,
+            "alpha",
+            "invalid",
+            &[definition("one"), definition("two")],
+            20
+        ),
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(
+        f.deploy(&mut store, "alpha", "r1", &[definition("original")], 40)
+            .unwrap(),
+        DeploymentChanges::default()
+    );
+    assert_eq!(store.routines().unwrap(), original);
+    let manual = claimed(store.claim(ALPHA, 1, MANUAL, 20).unwrap());
+    // Deployment edits one row before encountering a blocked removal. Neither edit survives.
+    let mut extra = definition("extra");
+    extra.name = "new".into();
+    assert!(
+        matches!(f.deploy(&mut store, "alpha", "r3", &[extra], 25), Err(Error::RemovalBlocked { execution, .. }) if execution == manual)
+    );
+    assert_eq!(store.routines().unwrap(), original);
+    let changes = f
+        .deploy(&mut store, "alpha", "r3", &[definition("edited")], 25)
+        .unwrap();
+    assert_eq!(changes.changed, ["sample"]);
+    drop(store);
+
+    // No checkout has ever existed. Recover both the current snapshots and the pinned run.
+    let mut store = f.open();
+    let deployed = store.routines().unwrap();
+    assert_eq!(deployed[0].revision, "r3");
+    assert_eq!(deployed[0].definition.body, "edited");
+    assert_eq!(deployed[0].activated_at, 10);
+    assert_eq!(deployed[1], original[1]);
+    assert!(matches!(
+        store.claim(ALPHA, 1, TICK, 25),
+        Err(Error::SnapshotChanged)
+    ));
+    let pinned = store.execution(manual).unwrap().unwrap();
+    assert_eq!(pinned.revision, "r1");
+    assert_eq!(pinned.definition, original[0].definition);
+    assert_eq!(store.unsettled().unwrap(), [pinned]);
+}
+
+#[test]
+fn checkpoint_survives_manual_runs_schedule_edits_and_removed_history() {
+    let f = Fixture::new();
+    let mut store = f.seed();
+    assert_eq!(
+        store
+            .claim(
+                ALPHA,
+                1,
+                Trigger::Scheduled {
+                    tick: 10,
+                    stale: false
+                },
+                20
+            )
+            .unwrap(),
+        Claim::BeforeActivation
+    );
+    let manual = claimed(store.claim(ALPHA, 1, MANUAL, 20).unwrap());
+    assert_eq!(store.routines().unwrap()[0].checkpoint, None);
+    let Claim::SkippedOverlap {
+        execution,
+        blocked_by,
+    } = store.claim(ALPHA, 1, TICK, 20).unwrap()
+    else {
+        panic!("expected overlap")
+    };
+    assert_eq!(blocked_by, manual);
+    assert_eq!(
+        store.execution(execution).unwrap().unwrap().blocked_by,
+        Some(manual)
+    );
+    assert!(!store.authorize_launch(execution, "digest", 20).unwrap());
+    let beta = claimed(store.claim(BETA, 1, TICK, 20).unwrap());
+    assert_ne!(beta, manual);
+    store
+        .record(manual, transition(1, Status::Failed, false))
+        .unwrap();
+    assert_eq!(
+        store.claim(ALPHA, 1, TICK, 30).unwrap(),
+        Claim::AlreadyHandled
+    );
+    let second = claimed(store.claim(ALPHA, 1, MANUAL, 30).unwrap());
+    assert_ne!(second, manual);
+    assert_eq!(store.routines().unwrap()[0].checkpoint, Some(20));
+    store
+        .record(second, transition(1, Status::Failed, false))
+        .unwrap();
+    let Claim::SkippedStale(stale) = store
+        .claim(
+            ALPHA,
+            1,
+            Trigger::Scheduled {
+                tick: 30,
+                stale: true,
+            },
+            40,
+        )
+        .unwrap()
+    else {
+        panic!("expected stale skip")
+    };
+    assert_eq!(
+        store.execution(stale).unwrap().unwrap().status,
+        Status::SkippedStale
+    );
+
+    let mut changed = definition("original");
+    changed.timezone = "Etc/GMT+1".into();
+    f.deploy(&mut store, "alpha", "r4", &[changed], 50).unwrap();
+    assert_eq!(store.routines().unwrap()[0].activated_at, 50);
+    assert_eq!(
+        store
+            .claim(
+                ALPHA,
+                2,
+                Trigger::Scheduled {
+                    tick: 49,
+                    stale: false
+                },
+                52
+            )
+            .unwrap(),
+        Claim::BeforeActivation
+    );
+    assert_eq!(
+        f.deploy(&mut store, "alpha", "empty", &[], 60)
+            .unwrap()
+            .removed,
+        ["sample"]
+    );
+    assert!(matches!(
+        store.claim(ALPHA, 3, MANUAL, 60),
+        Err(Error::NotDeployed)
+    ));
+    store
+        .0
+        .execute("DELETE FROM executions WHERE source = 'alpha'", [])
+        .unwrap();
+    // Re-add after a backwards clock step; the high-water mark cannot go backwards.
+    f.deploy(&mut store, "alpha", "r1", &[definition("original")], 15)
+        .unwrap();
+    drop(store);
+    let mut store = f.open();
+    assert_eq!(store.routines().unwrap()[0].checkpoint, Some(30));
+    assert_eq!(
+        store.claim(ALPHA, 4, TICK, 25).unwrap(),
+        Claim::AlreadyHandled
+    );
+    assert_eq!(
+        store.claim(BETA, 1, TICK, 25).unwrap(),
+        Claim::AlreadyHandled
+    );
+}
+
+#[test]
+fn manual_and_scheduled_writers_race_without_duplicate_claim_or_intent() {
+    for _ in 0..8 {
+        let f = Fixture::new();
+        let mut store = f.seed();
+        let barrier = Barrier::new(4);
+        let results = thread::scope(|scope| {
+            [MANUAL, MANUAL, TICK, TICK]
+                .map(|trigger| {
+                    let mut contender = f.open();
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        contender.claim(ALPHA, 1, trigger, 20).unwrap()
+                    })
+                })
+                .map(|handle| handle.join().unwrap())
+        });
+        let [id] = results
+            .iter()
+            .filter_map(|claim| match claim {
+                Claim::Claimed(id) => Some(*id),
+                _ => None,
+            })
+            .collect::<Vec<_>>()[..]
+        else {
+            panic!("expected exactly one claim: {results:?}")
+        };
+        assert!(results.contains(&Claim::AlreadyHandled));
+        for claim in results {
+            match claim {
+                Claim::Blocked(blocked_by) | Claim::SkippedOverlap { blocked_by, .. } => {
+                    assert_eq!(blocked_by, id)
+                }
+                Claim::Claimed(_) | Claim::AlreadyHandled => (),
+                _ => panic!("unexpected claim: {claim:?}"),
+            }
+        }
+        assert_eq!(store.routines().unwrap()[0].checkpoint, Some(20));
+        let barrier = Barrier::new(2);
+        let authorizations = thread::scope(|scope| {
+            let mut other = f.open();
+            let task = scope.spawn(|| {
+                barrier.wait();
+                store.authorize_launch(id, "fixture-digest", 21).unwrap()
+            });
+            barrier.wait();
+            usize::from(other.authorize_launch(id, "fixture-digest", 21).unwrap())
+                + usize::from(task.join().unwrap())
+        });
+        assert_eq!(authorizations, 1);
+        drop(store);
+        let mut store = f.open();
+        assert_eq!(store.execution(id).unwrap().unwrap().intent_at, Some(21));
+        assert!(!store.authorize_launch(id, "fixture-digest", 22).unwrap());
+        assert_eq!(
+            store.claim(ALPHA, 1, TICK, 22).unwrap(),
+            Claim::AlreadyHandled
+        );
+    }
+}
+
+fn assert_busy<T: std::fmt::Debug>(result: Result<T>) {
+    assert!(
+        matches!(result, Err(Error::Sql(rusqlite::Error::SqliteFailure(code, _))) if code.code == rusqlite::ErrorCode::DatabaseBusy),
+        "expected busy commit: {result:?}"
+    );
+}
+
+#[test]
+fn commit_failure_rolls_back_deploy_claim_intent_and_evidence() {
+    let f = Fixture::new();
+    let mut writer = f.seed();
+    let mut reader = Connection::open(&f.db).unwrap();
+    writer.0.busy_timeout(Duration::ZERO).unwrap();
+    let before = writer.routines().unwrap();
+    let read = reader.transaction().unwrap();
+    // Rollback-journal SQLite lets the writer update pages, but not commit
+    // while a read transaction holds a shared lock.
+    read.query_row("SELECT count(*) FROM sources", [], |_| Ok(()))
+        .unwrap();
+    assert_busy(f.deploy(
+        &mut writer,
+        "alpha",
+        "failed-update",
+        &[definition("not deployed")],
+        20,
+    ));
+    assert_busy(f.deploy(
+        &mut writer,
+        "new",
+        "failed-registration",
+        &[definition("not registered")],
+        20,
+    ));
+    assert_busy(writer.claim(ALPHA, 1, TICK, 20));
+    drop(read);
+    drop(writer);
+
+    let mut writer = f.open();
+    writer.0.busy_timeout(Duration::ZERO).unwrap();
+    assert_eq!(writer.routines().unwrap(), before);
+    assert!(writer.unsettled().unwrap().is_empty());
+    // The failed first registration did not reserve the canonical identity.
+    writer
+        .deploy(
+            Snapshot {
+                alias: "another",
+                repository: &f.repo("new"),
+                revision: "r1",
+                routines: &[],
+            },
+            20,
+        )
+        .unwrap();
+    let id = claimed(writer.claim(ALPHA, 1, TICK, 20).unwrap());
+    let read = reader.transaction().unwrap();
+    read.query_row("SELECT count(*) FROM executions", [], |_| Ok(()))
+        .unwrap();
+    assert_busy(writer.authorize_launch(id, "digest", 21));
+    assert_busy(writer.record(id, transition(1, Status::Failed, true)));
+    drop(read);
+    drop(writer);
+    let mut store = f.open();
+    let execution = store.execution(id).unwrap().unwrap();
+    assert_eq!(execution.status, Status::Starting);
+    assert!(!execution.unresolved);
+    assert_eq!(execution.intent_at, None);
+    assert!(store.events(id).unwrap().is_empty());
+    assert!(store.authorize_launch(id, "digest", 22).unwrap());
+}
+
+#[test]
+fn restart_preserves_evidence_exclusion_and_notification_keys() {
+    let f = Fixture::new();
+    let mut store = f.seed();
+    let id = claimed(store.claim(ALPHA, 1, MANUAL, 20).unwrap());
+    assert!(matches!(
+        store.record(id, transition(1, Status::Working, false)),
+        Err(Error::InvalidTransition)
+    ));
+    assert!(store.authorize_launch(id, "digest", 21).unwrap());
+    for (sequence, kind) in [
+        (1, EventKind::Terminal("tab-1")),
+        (2, EventKind::Process("process-1")),
+        (3, EventKind::Session("session-1")),
+    ] {
+        store
+            .record(
+                id,
+                Evidence {
+                    sequence,
+                    turn: None,
+                    at: 22,
+                    kind,
+                    detail: "observed",
+                },
+            )
+            .unwrap();
+    }
+    assert!(matches!(
+        store.record(id, transition(3, Status::Waiting, false)),
+        Err(Error::EvidenceSequence { expected: 4 })
+    ));
+    store
+        .record(id, transition(4, Status::Waiting, false))
+        .unwrap();
+    assert!(store.begin_notice(id, Notice::Wait(1), 28).unwrap());
+    assert!(store.finish_notice(id, Notice::Wait(1), true).unwrap());
+    assert!(store.begin_notice(id, Notice::Reminder(1), 29).unwrap());
+    store
+        .record(id, transition(5, Status::Failed, true))
+        .unwrap();
+    assert!(store.begin_notice(id, Notice::Failure, 30).unwrap());
+    assert!(store.finish_notice(id, Notice::Failure, false).unwrap());
+    drop(store);
+
+    let mut store = f.open();
+    let execution = store.execution(id).unwrap().unwrap();
+    assert_eq!(execution.status, Status::Failed);
+    assert!(execution.unresolved);
+    assert_eq!(execution.finalized_at, Some(29));
+    assert_eq!(execution.prompt_digest.as_deref(), Some("digest"));
+    assert_eq!(execution.terminal_ref.as_deref(), Some("tab-1"));
+    assert_eq!(execution.process_ref.as_deref(), Some("process-1"));
+    assert_eq!(execution.session_ref.as_deref(), Some("session-1"));
+    assert_eq!(store.unsettled().unwrap(), [execution]);
+    assert_eq!(
+        store.claim(ALPHA, 1, MANUAL, 30).unwrap(),
+        Claim::Blocked(id)
+    );
+    assert!(
+        matches!(store.claim(ALPHA, 1, TICK, 30).unwrap(), Claim::SkippedOverlap { blocked_by, .. } if blocked_by == id)
+    );
+    claimed(store.claim(BETA, 1, TICK, 30).unwrap());
+    assert!(
+        matches!(f.deploy(&mut store, "alpha", "r3", &[], 30), Err(Error::RemovalBlocked { execution, .. }) if execution == id)
+    );
+    assert!(!store.authorize_launch(id, "digest", 30).unwrap());
+    assert!(!store.begin_notice(id, Notice::Wait(1), 30).unwrap());
+    assert!(!store.begin_notice(id, Notice::Reminder(1), 30).unwrap());
+    assert_eq!(
+        store.delivery(id, Notice::Wait(1)).unwrap(),
+        Some(Delivery::Delivered)
+    );
+    assert_eq!(
+        store.delivery(id, Notice::Reminder(1)).unwrap(),
+        Some(Delivery::Attempted)
+    );
+    assert_eq!(store.delivery(id, Notice::Reminder(2)).unwrap(), None);
+    assert_eq!(
+        store.delivery(id, Notice::Failure).unwrap(),
+        Some(Delivery::Failed)
+    );
+    assert!(!store.finish_notice(id, Notice::Failure, true).unwrap());
+    assert!(store.begin_notice(id, Notice::Overlap, 30).unwrap());
+    assert!(!store.begin_notice(id, Notice::Overlap, 31).unwrap());
+    assert!(matches!(
+        store.record(id, transition(6, Status::Succeeded, false)),
+        Err(Error::InvalidTransition)
+    ));
+    store
+        .record(
+            id,
+            Evidence {
+                sequence: 6,
+                turn: None,
+                at: 32,
+                kind: EventKind::Resolution { actor: "owner" },
+                detail: "synthetic confirmed absence",
+            },
+        )
+        .unwrap();
+    let history = store.events(id).unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .map(|event| event.sequence)
+            .collect::<Vec<_>>(),
+        [1, 2, 3, 4, 5, 6]
+    );
+    assert_eq!(history[4].kind, "failed_unresolved");
+    assert_eq!(history[4].turn, Some(1));
+    assert_eq!(history[5].value.as_deref(), Some("owner"));
+    let resolved = store.execution(id).unwrap().unwrap();
+    assert_eq!(resolved.status, Status::Failed);
+    assert!(!resolved.unresolved);
+    assert_eq!(resolved.finalized_at, Some(29));
+    assert_eq!(
+        store.claim(ALPHA, 1, TICK, 33).unwrap(),
+        Claim::AlreadyHandled
+    );
+    assert_ne!(claimed(store.claim(ALPHA, 1, MANUAL, 33).unwrap()), id);
+}
+
+#[test]
+fn migration_version_survives_reopen_and_future_schema_is_rejected() {
+    let f = Fixture::new();
+    drop(f.open());
+    let conn = Connection::open(&f.db).unwrap();
+    let version = conn
+        .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+        .unwrap();
+    assert_eq!(version, 1);
+    drop(f.open());
+    conn.pragma_update(None, "user_version", 2).unwrap();
+    assert!(matches!(Store::open(&f.db), Err(Error::SchemaVersion(2))));
+}
