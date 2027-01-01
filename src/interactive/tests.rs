@@ -9,19 +9,18 @@ fn fixture(cwd: &str, extra: &str) -> Definition {
 }
 
 #[test]
-fn resolves_requested_directory_not_its_parent_or_link() {
+fn resolves_home_relative_paths_to_the_requested_directory() {
     let home = tempfile::tempdir().unwrap();
     let main = home.path().join("checkout/main");
     fs::create_dir_all(&main).unwrap();
     symlink("checkout/main", home.path().join("linked main")).unwrap();
-    let definition = fixture(
-        "~/linked main",
-        "space = 'Fixture Space'\nenable = ['none']",
-    );
-    let checked = preflight(&definition, Some(home.path()), None).unwrap();
-    assert_eq!(checked.cwd(), fs::canonicalize(main).unwrap());
-    assert_eq!(checked.space(), "Fixture Space");
-    assert!(checked.disable_optional_resources());
+    for cwd in ["~/linked main", "~//linked main"] {
+        let definition = fixture(cwd, "space = 'Fixture Space'\nenable = ['none']");
+        let checked = preflight(&definition, Some(home.path()), None).unwrap();
+        assert_eq!(checked.cwd(), fs::canonicalize(&main).unwrap());
+        assert_eq!(checked.space(), "Fixture Space");
+        assert!(checked.disable_optional_resources());
+    }
 
     let definition = fixture("~", "");
     let checked = preflight(&definition, Some(home.path()), None).unwrap();

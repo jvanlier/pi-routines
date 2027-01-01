@@ -599,7 +599,8 @@ fn lost_launch_reply_and_failed_failure_record_keep_only_that_routine_excluded()
     // response is lost and the scheduler cannot persist its uncertainty either.
     h.launcher.failure = Some(LaunchFailure::Uncertain);
     h.clock.set("2026-07-13T09:00:00Z");
-    assert!(engine.dispatch_due(&mut h.launcher).is_err());
+    let error = engine.dispatch_due(&mut h.launcher).unwrap_err();
+    assert!(format!("{error:#}").contains("fixture"));
     let execution = h.launcher.calls[0].execution;
     assert_eq!(h.history()[0].status, Status::Starting);
     assert!(h.history()[0].terminal_ref.is_none());
