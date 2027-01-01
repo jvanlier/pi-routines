@@ -18,7 +18,7 @@ Summarize my journal entries for {{ scheduled_date }} up to {{ scheduled_at }}.
 Ask me which highlights to keep.
 ```
 
-A deterministic prompt does not guarantee the agent's data sources support historical queries. The example's `slot` is a design input; the [interactive preflight](sessions.md#p9-status-preflight-only-production-launch-parked) rejects explicit slots until it can verify availability.
+A deterministic prompt does not guarantee the agent's data sources support historical queries. The example's `slot` is a design input; the [interactive preflight](sessions.md#p9-status-production-launch-parked) rejects explicit slots until it can verify availability.
 
 ## Headless check
 

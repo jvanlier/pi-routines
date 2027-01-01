@@ -26,6 +26,8 @@ Keep the schema small. Enforce unique scheduled occurrences by routine and absol
 
 The scheduler renders from the cached deployed definition, then rechecks wall time under the SQLite writer lock and checks generation, activation, checkpoint and overlap in the same transaction. A renderable start commits the claim and prompt digest/intent together. A failed render claims and records failure without authorizing launch. The lower-level store also supports separate claim and `authorize_launch` operations; in either case, only a newly committed intent permits the initial launch. On restart, reconcile `unsettled` assignments before scheduling. The store persists ordered evidence, finalization and notification attempts, but does not judge guest correlation or liveness, render prompts, send notifications or start sessions.
 
+The [candidate interactive wrapper](sessions.md#candidate-one-shot-host-wrapper) would separate create intent from a one-shot release of prompt bytes. The release is recorded in the existing execution row, not a second durable authority. It is not evidence that the guest received the prompt, and loss after release retains same-routine exclusion until independently reconciled. The current library only implements redemption state; no control socket or process launcher uses it.
+
 ## Trust boundaries
 
 - Trust the single user, reviewed routine files and executable. PiVM remains the sandbox, not a substitute for reviewing prompts with authenticated tools. Do not add a separate agent permission framework.

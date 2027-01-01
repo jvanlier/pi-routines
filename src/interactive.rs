@@ -1,4 +1,5 @@
-//! Local checks for a future Desktop adapter. This module cannot start work.
+//! Local checks and one-shot grant state for a future Desktop adapter.
+//! This module cannot start work or communicate with a child.
 
 use std::{
     ffi::OsStr,
@@ -8,7 +9,57 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 
-use crate::definition::Definition;
+use crate::{
+    definition::Definition,
+    scheduler::{Launch, prompt_digest},
+    store::Store,
+};
+
+/// Ephemeral daemon state for the original Desktop create attempt. Never stash
+/// it in Core, a mounted directory, or reconstruct it from a stored intent.
+/// The reference is visible in Core and is not a credential.
+pub struct PendingLaunch {
+    execution: i64,
+    reference: String,
+    digest: String,
+    prompt: String,
+}
+
+impl PendingLaunch {
+    /// Call only from the scheduler's fresh launch callback after preflight.
+    /// Drop on expiry, an uncertain create, or loss of the original peer.
+    pub fn new(launch: &Launch<'_>) -> Result<Self> {
+        ensure!(
+            launch.definition.interactive,
+            "expected an interactive definition"
+        );
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes)
+            .map_err(|_| anyhow::anyhow!("launch reference entropy unavailable"))?;
+        let reference = u128::from_be_bytes(bytes);
+        Ok(Self {
+            execution: launch.execution,
+            reference: format!("{reference:032x}"),
+            digest: prompt_digest(launch.prompt),
+            prompt: launch.prompt.prompt.clone(),
+        })
+    }
+
+    pub fn reference(&self) -> &str {
+        &self.reference
+    }
+
+    /// Daemon only, after independently verifying the original host wrapper
+    /// peer and its exact terminal. Do not expose this as a reference-only RPC.
+    /// Drop the pending request on a store error or failed reply. Neither is
+    /// retryable, even if the child never launched PiVM.
+    pub fn redeem(&self, store: &mut Store, reference: &str) -> Result<Option<&str>> {
+        if reference != self.reference || !store.redeem_wrapper(self.execution, &self.digest)? {
+            return Ok(None);
+        }
+        Ok(Some(&self.prompt))
+    }
+}
 
 /// Inputs checked locally, not authorization to create a space, tab or Pi session.
 #[derive(Debug)]

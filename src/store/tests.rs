@@ -617,8 +617,8 @@ fn migration_version_survives_reopen_and_future_schema_is_rejected() {
     let version = conn
         .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
     drop(f.open());
-    conn.pragma_update(None, "user_version", 3).unwrap();
-    assert!(matches!(Store::open(&f.db), Err(Error::SchemaVersion(3))));
+    conn.pragma_update(None, "user_version", 4).unwrap();
+    assert!(matches!(Store::open(&f.db), Err(Error::SchemaVersion(4))));
 }

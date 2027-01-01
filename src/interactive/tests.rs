@@ -1,7 +1,185 @@
-use std::os::unix::fs::symlink;
+use std::{os::unix::fs::symlink, sync::Barrier, thread};
+
+use chrono::DateTime;
+use rusqlite::Connection;
 
 use super::*;
-use crate::definition::parse;
+use crate::{
+    definition::{RoutineId, parse},
+    render::prepare_manual,
+    store::{self, Claim, EventKind, Evidence, Snapshot, Status, Trigger},
+};
+
+const PROMPT: &str = "--leading dash\n\"quotes\" and $HOME\n";
+
+fn wrapper_fixture(db: &Path) -> (Store, PendingLaunch) {
+    let mut store = Store::open(db).unwrap();
+    let definition =
+        parse(format!("+++\nschedule = '0 9 * * *'\ncwd = '~'\n+++\n{PROMPT}").as_bytes()).unwrap();
+    store
+        .deploy(
+            Snapshot {
+                alias: "test",
+                repository: db.parent().unwrap(),
+                revision: "synthetic",
+                routines: &[store::Definition {
+                    name: "routine".into(),
+                    schedule: "0 9 * * *".into(),
+                    timezone: definition.timezone.name().into(),
+                    body: definition.markdown.clone(),
+                }],
+            },
+            10,
+        )
+        .unwrap();
+    let id = store::RoutineId {
+        source: "test",
+        name: "routine",
+    };
+    let Claim::Claimed(execution) = store
+        .claim(id, 1, Trigger::Manual { reference_at: 20 }, 20)
+        .unwrap()
+    else {
+        panic!("expected a fresh claim");
+    };
+    let prompt =
+        prepare_manual(&definition, DateTime::from_timestamp(20, 0).unwrap(), None).unwrap();
+    let pending = PendingLaunch::new(&Launch {
+        execution,
+        id: &RoutineId::new(id.source, id.name).unwrap(),
+        definition: &definition,
+        prompt: &prompt,
+    })
+    .unwrap();
+    (store, pending)
+}
+
+// Model the child receiving a full grant, then execing. Do not start a process.
+fn fake_exec(pending: &PendingLaunch, store: &mut Store, reference: &str) -> Option<String> {
+    pending.redeem(store, reference).unwrap().map(str::to_owned)
+}
+
+#[test]
+fn wrapper_race_allows_only_one_exact_prompt_even_after_database_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("state.sqlite");
+    let (mut store, pending) = wrapper_fixture(&db);
+    let reference = pending.reference();
+    assert_eq!(reference.len(), 32);
+    assert!(reference.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(fake_exec(&pending, &mut store, reference).is_none()); // No intent.
+    assert!(
+        store
+            .authorize_launch(pending.execution, &pending.digest, 20)
+            .unwrap()
+    );
+    assert!(fake_exec(&pending, &mut store, "wrong reference").is_none());
+    drop(store);
+
+    let barrier = Barrier::new(2);
+    let deliveries = thread::scope(|scope| {
+        let race = || {
+            barrier.wait();
+            let mut store = Store::open(&db).unwrap();
+            fake_exec(&pending, &mut store, reference)
+        };
+        let first = scope.spawn(race);
+        let second = scope.spawn(race);
+        [first.join().unwrap(), second.join().unwrap()]
+    });
+    assert_eq!(
+        deliveries.into_iter().flatten().collect::<Vec<_>>(),
+        [PROMPT]
+    );
+    assert!(fake_exec(&pending, &mut Store::open(&db).unwrap(), reference).is_none());
+}
+
+#[test]
+fn failed_commit_releases_no_data() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("state.sqlite");
+    let (mut store, pending) = wrapper_fixture(&db);
+    assert!(
+        store
+            .authorize_launch(pending.execution, &pending.digest, 20)
+            .unwrap()
+    );
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE fixture_failure (
+        missing INTEGER REFERENCES executions(id) DEFERRABLE INITIALLY DEFERRED
+    ); CREATE TRIGGER reject_redeem AFTER UPDATE OF wrapper_redeemed ON executions
+        BEGIN INSERT INTO fixture_failure VALUES (-1); END;",
+    )
+    .unwrap();
+    assert!(pending.redeem(&mut store, pending.reference()).is_err());
+    let redeemed: bool = conn
+        .query_row("SELECT wrapper_redeemed FROM executions", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert!(!redeemed);
+}
+
+#[test]
+fn lost_reply_does_not_restore_grant() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("state.sqlite");
+    let (mut store, pending) = wrapper_fixture(&db);
+    assert!(
+        store
+            .authorize_launch(pending.execution, &pending.digest, 20)
+            .unwrap()
+    );
+    assert!(
+        pending
+            .redeem(&mut store, pending.reference())
+            .unwrap()
+            .is_some()
+    );
+    drop(store); // Discard the grant without invoking even the fake child exec.
+    let mut store = Store::open(&db).unwrap();
+    assert!(fake_exec(&pending, &mut store, pending.reference()).is_none());
+    let run = store.execution(pending.execution).unwrap().unwrap();
+    assert_eq!(run.status, Status::Starting);
+    assert!(run.terminal_ref.is_none());
+}
+
+#[test]
+fn wrapper_refuses_a_mismatched_digest_and_stopped_assignment() {
+    for (digest_matches, stopping) in [(false, false), (true, true)] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut store, pending) = wrapper_fixture(&root.path().join("state.sqlite"));
+        let digest = if digest_matches {
+            &pending.digest
+        } else {
+            "sha256:different"
+        };
+        assert!(
+            store
+                .authorize_launch(pending.execution, digest, 20)
+                .unwrap()
+        );
+        if stopping {
+            store
+                .record(
+                    pending.execution,
+                    Evidence {
+                        sequence: 1,
+                        turn: None,
+                        at: 21,
+                        detail: "synthetic cancellation",
+                        kind: EventKind::Transition {
+                            to: Status::Stopping,
+                            unresolved: false,
+                        },
+                    },
+                )
+                .unwrap();
+        }
+        assert!(fake_exec(&pending, &mut store, pending.reference()).is_none());
+    }
+}
 
 fn fixture(cwd: &str, extra: &str) -> Definition {
     parse(format!("+++\nschedule = '0 9 * * *'\ncwd = '{cwd}'\n{extra}\n+++\nSynthetic").as_bytes())

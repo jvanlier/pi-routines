@@ -337,7 +337,7 @@ fn store_id(id: &RoutineId) -> store::RoutineId<'_> {
     }
 }
 
-fn prompt_digest(prompt: &PreparedPrompt) -> String {
+pub(crate) fn prompt_digest(prompt: &PreparedPrompt) -> String {
     format!("sha256:{:x}", Sha256::digest(prompt.prompt.as_bytes()))
 }
 

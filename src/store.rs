@@ -10,7 +10,11 @@ use rusqlite::{
     Connection, OptionalExtension, Row, Transaction, TransactionBehavior::Immediate, params,
 };
 
-const MIGRATIONS: &[&str] = &[include_str!("store/001.sql"), include_str!("store/002.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("store/001.sql"),
+    include_str!("store/002.sql"),
+    include_str!("store/003.sql"),
+];
 
 #[path = "store/outcomes/mod.rs"]
 pub mod outcomes;
@@ -606,6 +610,20 @@ impl Store {
         let updated = write_intent(&tx, id, digest, at)?;
         tx.commit()?;
         Ok(updated)
+    }
+
+    /// Consume the wrapper's only grant before releasing any prompt data. A
+    /// successful commit is not evidence that the reply, exec or Pi intake ran.
+    pub(crate) fn redeem_wrapper(&mut self, id: i64, digest: &str) -> Result<bool> {
+        let tx = self.0.transaction_with_behavior(Immediate)?;
+        let updated = tx.execute(
+            "UPDATE executions SET wrapper_redeemed = 1
+             WHERE id = ?1 AND status = ?2 AND intent_at IS NOT NULL
+             AND prompt_digest = ?3 AND wrapper_redeemed = 0",
+            params![id, Status::Starting as u8, digest],
+        )?;
+        tx.commit()?;
+        Ok(updated == 1)
     }
 
     /// Persist the event and its effects together. The lifecycle monitor decides
