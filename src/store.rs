@@ -10,7 +10,13 @@ use rusqlite::{
     Connection, OptionalExtension, Row, Transaction, TransactionBehavior::Immediate, params,
 };
 
-const MIGRATIONS: &[&str] = &[include_str!("store/001.sql"), include_str!("store/002.sql")];
+use crate::render::RenderContext;
+
+const MIGRATIONS: &[&str] = &[
+    include_str!("store/001.sql"),
+    include_str!("store/002.sql"),
+    include_str!("store/003.sql"),
+];
 
 #[path = "store/outcomes/mod.rs"]
 pub mod outcomes;
@@ -207,6 +213,9 @@ pub struct Execution {
     pub blocked_by: Option<i64>,
     pub intent_at: Option<i64>,
     pub prompt_digest: Option<String>,
+    /// Exact template inputs at intent time. Absent for legacy or low-level
+    /// digest-only intents; not inferred from the second-resolution reference.
+    pub render_context: Option<RenderContext>,
     pub terminal_ref: Option<String>,
     pub process_ref: Option<String>,
     pub session_ref: Option<String>,
@@ -475,7 +484,7 @@ impl Store {
         &mut self,
         id: RoutineId<'_>,
         generation: i64,
-        digest: Option<&str>,
+        rendered: Option<(&str, &RenderContext)>,
         decision: impl FnOnce() -> Option<(Trigger, i64)>,
     ) -> Result<Option<Claim>> {
         let tx = self.0.transaction_with_behavior(Immediate)?;
@@ -483,8 +492,8 @@ impl Store {
             return Ok(None);
         };
         let claim = Self::stage_claim(&tx, id, generation, trigger, now)?;
-        if let (Claim::Claimed(execution), Some(digest)) = (&claim, digest)
-            && !write_intent(&tx, *execution, digest, now)?
+        if let (Claim::Claimed(execution), Some((digest, context))) = (&claim, rendered)
+            && !write_intent(&tx, *execution, digest, Some(context), now)?
         {
             return Err(Error::InvalidTransition);
         }
@@ -602,8 +611,29 @@ impl Store {
     /// The caller may invoke the launcher only after this returns `true`. A
     /// persisted intent, including one found after a restart, never authorizes replay.
     pub fn authorize_launch(&mut self, id: i64, digest: &str, at: i64) -> Result<bool> {
+        self.authorize_intent(id, digest, None, at)
+    }
+
+    /// Authorize a separately claimed launch with its exact template inputs.
+    pub fn authorize_rendered_launch(
+        &mut self,
+        id: i64,
+        digest: &str,
+        context: &RenderContext,
+        at: i64,
+    ) -> Result<bool> {
+        self.authorize_intent(id, digest, Some(context), at)
+    }
+
+    fn authorize_intent(
+        &mut self,
+        id: i64,
+        digest: &str,
+        context: Option<&RenderContext>,
+        at: i64,
+    ) -> Result<bool> {
         let tx = self.0.transaction_with_behavior(Immediate)?;
-        let updated = write_intent(&tx, id, digest, at)?;
+        let updated = write_intent(&tx, id, digest, context, at)?;
         tx.commit()?;
         Ok(updated)
     }
@@ -617,6 +647,40 @@ impl Store {
         Self::stage_record(&tx, id, evidence)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Host evidence has no external sequence to verify. Allocate it under the
+    /// same writer lock as the transition; externally sequenced evidence still uses `record`.
+    pub(crate) fn record_next(
+        &mut self,
+        id: i64,
+        at: i64,
+        kind: EventKind<'_>,
+        detail: &str,
+    ) -> Result<()> {
+        let tx = self.0.transaction_with_behavior(Immediate)?;
+        let sequence = Self::next_sequence(&tx, id)?;
+        Self::stage_record(
+            &tx,
+            id,
+            Evidence {
+                sequence,
+                turn: None,
+                at,
+                kind,
+                detail,
+            },
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn next_sequence(tx: &Transaction<'_>, id: i64) -> Result<i64> {
+        Ok(tx.query_row(
+            "SELECT COALESCE(MAX(sequence), 0) + 1 FROM events WHERE execution = ?1",
+            [id],
+            |row| row.get(0),
+        )?)
     }
 
     fn stage_record(tx: &Transaction<'_>, id: i64, evidence: Evidence<'_>) -> Result<()> {
@@ -638,11 +702,7 @@ impl Store {
             )
             .optional()?
             .ok_or(Error::NoExecution)?;
-        let expected = tx.query_row(
-            "SELECT COALESCE(MAX(sequence), 0) + 1 FROM events WHERE execution = ?1",
-            [id],
-            |row| row.get::<_, i64>(0),
-        )?;
+        let expected = Self::next_sequence(tx, id)?;
         if sequence != expected {
             return Err(Error::EvidenceSequence { expected });
         }
@@ -767,14 +827,24 @@ impl Store {
     }
 }
 
-fn write_intent(tx: &Transaction<'_>, id: i64, digest: &str, at: i64) -> Result<bool> {
+fn write_intent(
+    tx: &Transaction<'_>,
+    id: i64,
+    digest: &str,
+    context: Option<&RenderContext>,
+    at: i64,
+) -> Result<bool> {
     if !bounded(digest, 256) {
         return Err(Error::Invalid("prompt digest"));
     }
+    let context = context
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|_| Error::Invalid("render context"))?;
     Ok(tx.execute(
-        "UPDATE executions SET intent_at = ?2, prompt_digest = ?3
+        "UPDATE executions SET intent_at = ?2, prompt_digest = ?3, render_context = ?4
          WHERE id = ?1 AND status = 0 AND intent_at IS NULL",
-        params![id, at, digest],
+        params![id, at, digest, context],
     )? == 1)
 }
 
@@ -806,6 +876,18 @@ fn read_definition(row: &Row<'_>) -> rusqlite::Result<Definition> {
 }
 
 fn read_execution(row: &Row<'_>) -> rusqlite::Result<Execution> {
+    let index = row.as_ref().column_index("render_context")?;
+    let render_context = row
+        .get::<_, Option<String>>(index)?
+        .map(|json| serde_json::from_str(&json))
+        .transpose()
+        .map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                index,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?;
     Ok(Execution {
         id: row.get("id")?,
         source: row.get("source")?,
@@ -819,6 +901,7 @@ fn read_execution(row: &Row<'_>) -> rusqlite::Result<Execution> {
         blocked_by: row.get("blocked_by")?,
         intent_at: row.get("intent_at")?,
         prompt_digest: row.get("prompt_digest")?,
+        render_context,
         terminal_ref: row.get("terminal_ref")?,
         process_ref: row.get("process_ref")?,
         session_ref: row.get("session_ref")?,
