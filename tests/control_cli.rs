@@ -257,10 +257,37 @@ fn backup_before_launch_restores_only_to_quarantine() {
     assert_eq!(fs::read(&backup_path).unwrap(), original_backup);
     assert_eq!(fs::read_dir(&backup_dir).unwrap().count(), 1);
 
+    let database = state.join("routines.db");
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute_batch("DROP TABLE maintenance; PRAGMA user_version=5;")
+        .unwrap();
+    let pre_upgrade = fs::read(&database).unwrap();
+    let legacy_backup = backup_dir.join("legacy.sqlite");
+    expect(
+        &state,
+        &["maintenance", "backup", legacy_backup.to_str().unwrap()],
+        true,
+        "standalone SQLite backup",
+    );
+    assert_eq!(fs::read(&database).unwrap(), pre_upgrade);
     let worker = fake(&state);
     expect(&state, &["status"], true, "Ledger mode: paused");
     expect(&state, &["run", "left:journal"], false, "paused");
     drop(worker);
+    expect(&state, &["maintenance", "resume"], true, "unpaused");
+    expect(
+        &state,
+        &["maintenance", "pause", "--offline"],
+        true,
+        "paused durably",
+    );
+    expect(
+        &state,
+        &["maintenance", "inspect"],
+        true,
+        "Ledger mode: paused",
+    );
     expect(&state, &["maintenance", "resume"], true, "unpaused");
     let worker = fake(&state);
     expect(&state, &["run", "left:journal"], true, "Execution 1");

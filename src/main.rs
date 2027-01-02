@@ -16,7 +16,7 @@ use pi_routines::{
 
 const USAGE: &str = "usage: pi-routines COMMAND
   daemon | list | status | launch-agent LABEL
-  maintenance pause | inspect | resume | cleanup [--apply]
+  maintenance pause [--offline] | inspect | resume | cleanup [--apply]
   maintenance backup FILE | restore FILE
   validate PATH | render FILE [--at TIME]
   deploy SOURCE PATH | run SOURCE:NAME [--at TIME]
@@ -75,6 +75,7 @@ fn run(invoked_at: DateTime<Utc>) -> Result<bool> {
             ("pause", []) => Request::Pause {},
             (action, rest) => {
                 let operation = match (action, rest) {
+                    ("pause", [flag]) if flag == "--offline" => Offline::Pause,
                     ("inspect", []) => Offline::Inspect,
                     ("resume", []) => Offline::Resume,
                     ("cleanup", []) => Offline::Cleanup { apply: false },

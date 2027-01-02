@@ -31,15 +31,21 @@ pub(crate) struct Cleanup {
 
 impl Store {
     // Maintenance must not implicitly migrate the original before backup.
-    pub(crate) fn open_current(path: &Path) -> Result<Self> {
+    pub(crate) fn open_for_maintenance(
+        path: &Path,
+        allow_legacy_backup: bool,
+    ) -> Result<(Self, bool)> {
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        // v5 is the pre-pause daemon and already has enough launch evidence
+        // to check for unsettled headless assignments before the first upgrade.
+        let legacy = allow_legacy_backup && version == 5;
         ensure!(
-            version == MIGRATIONS.len() as i64,
+            version == MIGRATIONS.len() as i64 || legacy,
             "expected the current ledger schema"
         );
         Self::configure(&conn)?;
-        Ok(Self(conn))
+        Ok((Self(conn), legacy))
     }
 
     pub(crate) fn mode(&self) -> Result<Mode> {
@@ -118,11 +124,18 @@ impl Store {
                AND (dispatch_scope IS NULL OR outcome_repaired = 1);",
         )?;
         let history_cutoff = now - 90 * DAY;
-        let executions = tx.execute(
-            "DELETE FROM executions AS x WHERE id IN (SELECT id FROM eligible)
-             AND finalized_at < ?1
-             AND NOT EXISTS (SELECT 1 FROM events WHERE execution = x.id AND at >= ?1)",
+        tx.execute_batch("CREATE TEMP TABLE expired_history (id INTEGER PRIMARY KEY)")?;
+        tx.execute(
+            "INSERT INTO expired_history SELECT id FROM executions AS x
+             WHERE id IN (SELECT id FROM eligible) AND finalized_at < ?1
+               AND NOT EXISTS (SELECT 1 FROM events WHERE execution = x.id AND at >= ?1)",
             [history_cutoff],
+        )?;
+        let executions = tx.execute(
+            "DELETE FROM executions WHERE id IN (SELECT id FROM expired_history)
+             AND id NOT IN (SELECT blocked_by FROM executions WHERE blocked_by IS NOT NULL
+                            AND id NOT IN (SELECT id FROM expired_history))",
+            [],
         )?;
         // Keep transition history for duration reporting, and keep resolution attestations.
         let events = tx.execute(
@@ -131,7 +144,7 @@ impl Store {
                               'failed', 'failed_unresolved', 'cancelled', 'resolved')",
             params![now - 30 * DAY],
         )?;
-        tx.execute_batch("DROP TABLE eligible")?;
+        tx.execute_batch("DROP TABLE eligible; DROP TABLE expired_history")?;
         if apply {
             tx.commit()?;
         } else {

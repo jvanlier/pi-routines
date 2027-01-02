@@ -18,7 +18,7 @@ impl Store {
             .path()
             .filter(|path| !path.is_empty())
             .context("scheduler needs a file-backed ledger")?;
-        Self::lock_scheduler_at(std::path::Path::new(path))
+        Self::lock_scheduler_at(&std::path::Path::new(path).canonicalize()?)
     }
 
     pub(crate) fn lock_scheduler_at(path: &std::path::Path) -> anyhow::Result<std::fs::File> {

@@ -119,6 +119,8 @@ fn retention_boundaries_keep_recovery_evidence_and_schedule_state() {
             Some("synthetic scope"),
         ),
         ("recent-resolution", 5, false, Some(HISTORY - 1), None),
+        ("blocker", 4, false, Some(HISTORY - 1), None),
+        ("recent-skip", 7, false, Some(HISTORY), None),
     ] {
         store.0.execute(
             "INSERT INTO executions (source, name, revision, definition, schedule, timezone, reference_at,
@@ -141,6 +143,10 @@ fn retention_boundaries_keep_recovery_evidence_and_schedule_state() {
          (6, 1, NULL, ?3, 'resolved', 'uid:1', 'keep recent resolution audit')",
             params![HISTORY - 1, LOG - 1, LOG],
         )
+        .unwrap();
+    store
+        .0
+        .execute("UPDATE executions SET blocked_by = 7 WHERE id = 8", [])
         .unwrap();
     assert!(store.begin_notice(3, Notice::Wait(1), HISTORY).unwrap());
 
@@ -171,6 +177,8 @@ fn retention_boundaries_keep_recovery_evidence_and_schedule_state() {
             .iter()
             .any(|notice| notice.execution == 3 && matches!(notice.notice, Notice::Reminder(1)))
     );
+    assert!(store.execution(7).unwrap().is_some());
+    assert_eq!(store.execution(8).unwrap().unwrap().blocked_by, Some(7));
     assert_eq!(store.routines().unwrap(), before);
 }
 
@@ -188,7 +196,7 @@ fn restore_migrates_an_older_copy_without_modifying_the_input() {
     let output = f.root.path().join("restored.db");
     Store::restore_into(&f.db, &output).unwrap();
     assert_eq!(std::fs::read(&f.db).unwrap(), original);
-    let staged = Store::open_current(&output).unwrap();
+    let (staged, _) = Store::open_for_maintenance(&output, false).unwrap();
     assert!(staged.mode().unwrap() == Mode::Quarantined);
     assert_eq!(staged.routines().unwrap().len(), 2);
 }

@@ -415,6 +415,27 @@ fn durable_pause_does_not_consume_a_due_tick_on_restart() {
 }
 
 #[test]
+fn pre_pause_schema_upgrade_does_not_dispatch_a_due_tick() {
+    let mut h = Harness::new("2026-07-14T08:59:30Z");
+    let repo = h.repo("a");
+    weekday(&repo);
+    let mut engine = h.start();
+    engine.deploy("a", &repo).unwrap();
+    drop(engine);
+    Connection::open(&h.db)
+        .unwrap()
+        .execute_batch("DROP TABLE maintenance; PRAGMA user_version=5;")
+        .unwrap();
+
+    h.clock.set("2026-07-14T09:00:00Z");
+    let mut engine = h.start();
+    h.pass(&mut engine, "2026-07-14T09:00:00Z", Event::Wake);
+    assert!(engine.paused);
+    assert!(h.launcher.calls.is_empty());
+    assert!(engine.store.routines().unwrap()[0].checkpoint.is_none());
+}
+
+#[test]
 fn reversed_wall_deadline_and_guard_recheck_without_idle_sql_or_git() {
     let mut h = Harness::new("2026-07-13T08:59:30Z");
     let repo = h.repo("a");

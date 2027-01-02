@@ -325,6 +325,11 @@ impl Store {
             tx.execute_batch(sql)?;
             tx.pragma_update(None, "user_version", (index + 1) as i64)?;
         }
+        // A new ledger has nothing to dispatch. An upgraded ledger may have a
+        // due tick before it can accept control requests, so leave it paused.
+        if applied == 0 {
+            tx.execute("UPDATE maintenance SET mode = 'running' WHERE id = 1", [])?;
+        }
         tx.commit()?;
         Ok(Self(connection))
     }

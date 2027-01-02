@@ -3,7 +3,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::ErrorKind,
     os::unix::{
-        fs::{OpenOptionsExt, PermissionsExt},
+        fs::{MetadataExt, OpenOptionsExt},
         net::SocketAddr,
     },
     path::{Path, PathBuf},
@@ -13,7 +13,9 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 
-use super::{DATABASE, Query, SOCKET, check_sidecars, inspect, private_directory, private_file};
+use super::{
+    DATABASE, Query, SOCKET, check_sidecars, inspect, owner_uid, private_directory, private_file,
+};
 use crate::store::{Store, maintenance::Mode};
 
 const DAEMON_LOG: &str = "launchd.stderr.log";
@@ -21,6 +23,7 @@ const LOCK: &str = "routines.db.scheduler-lock";
 
 pub enum Offline<'a> {
     Inspect,
+    Pause,
     Resume,
     Cleanup { apply: bool },
     Backup(&'a Path),
@@ -50,14 +53,21 @@ pub fn offline(state: &Path, action: Offline<'_>, now: DateTime<Utc>) -> Result<
 
     private_file(&database, &fs::symlink_metadata(&database)?)?;
     check_sidecars(&database, true)?;
-    let mut store = Store::open_current(&database)?;
+    let (mut store, legacy_backup) =
+        Store::open_for_maintenance(&database, matches!(action, Offline::Backup(_)))?;
     if let Offline::Inspect = action {
         let status = inspect(&store, Query::Status, now)?;
         let deployments = inspect(&store, Query::List, now)?;
         return Ok(format!("{status}{deployments}"));
     }
+    if let Offline::Pause = action {
+        if store.mode()? != Mode::Paused {
+            store.set_mode(Mode::Running, Mode::Paused)?;
+        }
+        return Ok("Launches paused durably while the daemon is stopped".into());
+    }
     ensure!(
-        store.mode()? == Mode::Paused,
+        legacy_backup || store.mode()? == Mode::Paused,
         "operation requires the original ledger paused and the daemon stopped"
     );
     match action {
@@ -103,7 +113,7 @@ pub fn offline(state: &Path, action: Offline<'_>, now: DateTime<Utc>) -> Result<
             staged.publish(&output)?;
             Ok("Created a private standalone SQLite backup".into())
         }
-        Offline::Inspect | Offline::Restore(_) => unreachable!(),
+        Offline::Inspect | Offline::Pause | Offline::Restore(_) => unreachable!(),
     }
 }
 
@@ -161,9 +171,14 @@ pub fn launch_agent(state: &Path, label: &str) -> Result<String> {
     SocketAddr::from_pathname(state.join(SOCKET))
         .context("state path is too long for the control socket")?;
     let executable = env::current_exe()?.canonicalize()?;
+    let metadata = fs::metadata(&executable)?;
     ensure!(
-        fs::metadata(&executable)?.permissions().mode() & 0o111 != 0,
-        "LaunchAgent executable is not executable"
+        !executable.starts_with(&state)
+            && metadata.is_file()
+            && metadata.uid() == owner_uid()
+            && metadata.mode() & 0o100 != 0
+            && metadata.mode() & 0o022 == 0,
+        "LaunchAgent needs a stable owner-controlled executable outside the state directory"
     );
     let home = PathBuf::from(env::var_os("HOME").context("HOME is not set")?);
     ensure!(
