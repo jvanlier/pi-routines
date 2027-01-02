@@ -38,7 +38,12 @@ function exclusive(path, bytes) {
   }
 }
 
-export function wire(pi, parameters, root) {
+export function readBinding(root, name = 'current') {
+  const selected = readText(join(root, name), 32);
+  return /^[0-9a-f]{32}$/.test(selected) ? selected : null;
+}
+
+export function wire(pi, parameters, root, replacementBinding) {
   let dir, execution, session, turn = 0, active = false, closed = false, result, retry = false;
   const close = () => {
     if (closed) return;
@@ -72,8 +77,9 @@ export function wire(pi, parameters, root) {
   const armRuntime = (ctx, allowInitial) => {
     if (execution || closed) return;
     try {
-      const selected = readText(join(root, 'current'), 32);
-      if (!/^[0-9a-f]{32}$/.test(selected)) return;
+      const replacement = replacementBinding?.();
+      const selected = replacement === undefined ? readBinding(root) : replacement;
+      if (!selected) return;
       dir = join(root, `binding-${selected}`);
       if (!lstatSync(dir).isDirectory() || !notDisarmed()) return;
       const arm = JSON.parse(readText(join(dir, 'arm.json'), LIMIT));
@@ -81,7 +87,7 @@ export function wire(pi, parameters, root) {
           (arm.session !== null && !id(arm.session))) return;
       session = ctx.sessionManager.getSessionId();
       if (!id(session) || (arm.session === null
-        ? !allowInitial || ctx.sessionManager.getEntries().some((entry) => entry.type === 'message')
+        ? replacement !== undefined || !allowInitial || ctx.sessionManager.getEntries().some((entry) => entry.type === 'message')
         : arm.session !== session)) return;
       exclusive(join(dir, 'consumed'), '');
       execution = arm.execution;

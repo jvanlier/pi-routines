@@ -826,8 +826,12 @@ impl Monitor {
         });
         self.move_target = None;
         self.attached = false;
-        let marker = if moved { "replacement" } else { "attached" };
-        self.mark(&format!("{marker}-{}", frame.sequence))?;
+        if moved {
+            self.channel
+                .acknowledge_replacement(&self.dir, frame.sequence)?;
+        } else {
+            self.mark(&format!("attached-{}", frame.sequence))?;
+        }
         Ok(())
     }
 

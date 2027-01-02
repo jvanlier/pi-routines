@@ -1,22 +1,30 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout } from 'node:timers/promises';
 import test from 'node:test';
+import { wire } from './journal.mjs';
 
 async function observer(t) {
-  const root = await mkdtemp(join(tmpdir(), 'routine-observer-'));
+  const outcome = await mkdtemp(join(tmpdir(), 'routine-observer-'));
+  const root = join(outcome, 'observe');
+  await mkdir(root);
   const mark = (name, value = '') => writeFile(join(root, name), value);
-  t.after(async () => { await mark('finished'); await setTimeout(60); await rm(root, { recursive: true }); });
+  t.after(async () => { await mark('finished'); await setTimeout(60); await rm(outcome, { recursive: true }); });
+  await writeFile(join(outcome, 'journal.mjs'), await readFile(new URL('./journal.mjs', import.meta.url)));
   await mark('scope.json', JSON.stringify({ execution: 17 }));
-  await mark('observe.mts', 'const outcomes = () => {};\n' + await readFile(new URL('./observe.ts', import.meta.url), 'utf8'));
+  await mark('observe.mts', 'const outcomes = (pi, select) => pi.capture(select);\n' + await readFile(new URL('./observe.ts', import.meta.url), 'utf8'));
   const hooks = {};
-  (await import(pathToFileURL(join(root, 'observe.mts')))).default({ on(name, callback) { hooks[name] = callback; } });
+  let replacement;
+  (await import(pathToFileURL(join(root, 'observe.mts')))).default({
+    on(name, callback) { hooks[name] = callback; },
+    capture(select) { replacement = select; },
+  });
   const frames = async () => Promise.all((await readdir(root)).filter(name => /^\d+\.json$/.test(name))
     .map(async name => JSON.parse(await readFile(join(root, name), 'utf8'))));
-  return { hooks, root, mark, frames };
+  return { hooks, root, mark, frames, outcome, replacement };
 }
 
 function context(root) {
@@ -57,16 +65,29 @@ test('interrupt acknowledges only after settle, no dialog and no queued work', {
   assert.equal(ctx.closed, false);
 });
 
-test('a rebuilt runtime can acknowledge a stop on the new worktree', { timeout: 5000 }, async t => {
-  const { hooks, root, mark, frames } = await observer(t);
+test('a rebuilt runtime arms and acknowledges a stop even when current is missing', { timeout: 5000 }, async t => {
+  const { hooks, root, mark, frames, outcome, replacement } = await observer(t);
   const ctx = context(root);
   const previous = '/synthetic/old-session.jsonl';
   await mark('attached-1');
   await hooks.session_start({ reason: 'startup' }, ctx);
   hooks.tool_execution_end({ toolName: 'move_to_worktree', isError: false, result: { details: { path: root } } }, ctx);
   ctx.sessionManager.getHeader = () => ({ parentSession: previous });
+  const token = 'a'.repeat(32);
+  const binding = join(outcome, `binding-${token}`);
+  await mkdir(binding);
+  await writeFile(join(binding, 'arm.json'), JSON.stringify({ v: 1, execution: token, session: 'synthetic' }));
   await mark('replacement-3');
-  await hooks.session_start({ reason: 'resume', previousSessionFile: previous }, ctx);
+  let completed = false;
+  const rebuilding = hooks.session_start({ reason: 'resume', previousSessionFile: previous }, ctx).then(() => { completed = true; });
+  await setTimeout(60);
+  assert.equal(completed, false);
+  await mark('replacement-3', token);
+  await rebuilding;
+  const journal = {};
+  wire({ on(name, callback) { journal[name] = callback; }, registerTool() {} }, {}, outcome, replacement);
+  journal.session_start({ reason: 'resume' }, ctx);
+  assert.deepEqual(JSON.parse(await readFile(join(binding, 'ready.json'), 'utf8')), { v: 1, execution: token, session: 'synthetic' });
   hooks.turn_start({}, ctx);
   await mark('interrupt');
   while (ctx.aborted === 0) await setTimeout(20);

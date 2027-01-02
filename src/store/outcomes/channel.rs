@@ -230,6 +230,17 @@ impl Channel {
         open_at(&self.root, "observe", libc::O_RDONLY | libc::O_DIRECTORY)
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn acknowledge_replacement(&self, observer: &File, sequence: u32) -> io::Result<()> {
+        // Publish the exact binding with the one-use acknowledgement. A guest
+        // that saw the old `current` inode can miss its rename across the mount.
+        write(
+            observer,
+            &format!("replacement-{sequence}"),
+            self.token.as_bytes(),
+        )
+    }
+
     pub(crate) fn disarm(&self) -> Result<()> {
         match write(&self.dir, "disarmed", &[]) {
             // Any entry with this name (including a symlink) means closed to the writer.
