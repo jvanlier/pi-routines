@@ -421,7 +421,10 @@ fn core_rpc(
             ObservationLoss::Identity
         );
     }
+    // Configure timeouts before sending. Core can reply and close as soon as
+    // it has the request; configuring the socket after that can fail on macOS.
     stream.set_write_timeout(Some(timeout))?;
+    stream.set_read_timeout(Some(timeout))?;
     writeln!(
         stream,
         "{}",
@@ -430,12 +433,7 @@ fn core_rpc(
     let mut bytes = Vec::new();
     let mut buffer = [0; 8192];
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        ensure!(!remaining.is_zero(), "Core reply timed out");
-        // Darwin can reject a fractional timeout that rounds up across a
-        // whole second in the kernel. Use millisecond precision for Core IO.
-        let millis = u64::try_from(remaining.as_millis()).context("Core deadline out of range")?;
-        stream.set_read_timeout(Some(Duration::from_millis(millis.max(1))))?;
+        ensure!(Instant::now() < deadline, "Core reply timed out");
         let size = stream.read(&mut buffer)?;
         ensure!(size > 0, "Core closed without a reply");
         let end = buffer[..size].iter().position(|&byte| byte == b'\n');

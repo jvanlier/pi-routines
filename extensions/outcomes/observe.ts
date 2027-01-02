@@ -56,6 +56,13 @@ export default function (pi: ExtensionAPI) {
     if (!sequence && !initial) return;
     const rebuilt = event.reason === 'resume' && parent && parent === event.previousSessionFile;
     if (!initial && !rebuilt) return;
+    if (rebuilt) {
+      turn = 0;
+      moving = false;
+      settled = false;
+      began = false;
+      dialogs = 0;
+    }
     // One observer per Pi runtime. Do not retain the old context after /wt-move.
     if (shared.stopTimer) clearInterval(shared.stopTimer);
     let requested = false;

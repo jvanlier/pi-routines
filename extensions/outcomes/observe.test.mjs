@@ -61,8 +61,11 @@ test('a rebuilt runtime can acknowledge a stop on the new worktree', { timeout: 
   const { hooks, root, mark, frames } = await observer(t);
   const ctx = context(root);
   const previous = '/synthetic/old-session.jsonl';
+  await mark('attached-1');
+  await hooks.session_start({ reason: 'startup' }, ctx);
+  hooks.tool_execution_end({ toolName: 'move_to_worktree', isError: false, result: { details: { path: root } } }, ctx);
   ctx.sessionManager.getHeader = () => ({ parentSession: previous });
-  await mark('replacement-1');
+  await mark('replacement-3');
   await hooks.session_start({ reason: 'resume', previousSessionFile: previous }, ctx);
   hooks.turn_start({}, ctx);
   await mark('interrupt');
