@@ -1,7 +1,10 @@
 use std::{
     env, fs,
     io::Write,
-    os::unix::{fs::PermissionsExt, net::UnixStream},
+    os::unix::{
+        fs::{MetadataExt, PermissionsExt, symlink},
+        net::UnixStream,
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     thread,
@@ -220,14 +223,10 @@ fn backup_before_launch_restores_only_to_quarantine() {
         0o600
     );
     let original_backup = fs::read(&backup_path).unwrap();
+    let agent = ["launch-agent", "org.example.synthetic"];
+    expect(&state, &agent, true, "<plist");
     let log_path = state.join("launchd.stderr.log");
-    let log = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&log_path)
-        .unwrap();
-    log.set_permissions(fs::Permissions::from_mode(0o600))
-        .unwrap();
+    let log = fs::OpenOptions::new().write(true).open(&log_path).unwrap();
     log.set_times(fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
         .unwrap();
     drop(log);
@@ -247,6 +246,8 @@ fn backup_before_launch_restores_only_to_quarantine() {
         "1 launchd stderr files",
     );
     assert!(!log_path.exists());
+    expect(&state, &agent, true, "<plist");
+    assert_eq!(fs::metadata(&log_path).unwrap().mode() & 0o777, 0o600);
     assert!(unrelated.is_file());
     expect(
         &state,
@@ -389,7 +390,7 @@ fn maintenance_refuses_backup_and_resume_while_headless_is_unsettled() {
 }
 
 #[test]
-fn launch_agent_is_data_only_with_escaped_private_paths() {
+fn launch_agent_renders_escaped_paths_and_prepares_private_stderr() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let state = root.path().join("state & <private>");
     fs::create_dir(&state).unwrap();
@@ -402,7 +403,7 @@ fn launch_agent_is_data_only_with_escaped_private_paths() {
     );
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
     let link = root.path().join("redirected");
-    std::os::unix::fs::symlink(&state, &link).unwrap();
+    symlink(&state, &link).unwrap();
     expect(
         &link,
         &["launch-agent", "org.example.synthetic"],
@@ -410,6 +411,7 @@ fn launch_agent_is_data_only_with_escaped_private_paths() {
         "not a symlink",
     );
     expect(&state, &["launch-agent", "bad/label"], false, "reverse-DNS");
+    assert_eq!(fs::read_dir(&state).unwrap().count(), 0);
     let plist = expect(
         &state,
         &["launch-agent", "org.example.synthetic"],
@@ -420,10 +422,45 @@ fn launch_agent_is_data_only_with_escaped_private_paths() {
     assert!(plist.contains("<key>LimitLoadToSessionType</key><string>Aqua</string>"));
     assert!(plist.contains("<key>Umask</key><integer>63</integer>"));
     assert!(!plist.contains("KeepAlive"));
-    assert_eq!(fs::read_dir(&state).unwrap().count(), 0);
+    let log = state.join("launchd.stderr.log");
+    let metadata = fs::symlink_metadata(&log).unwrap();
+    assert!(metadata.is_file());
+    assert_eq!(metadata.mode() & 0o777, 0o600);
+    assert_eq!(metadata.len(), 0);
+    assert_eq!(fs::read_dir(&state).unwrap().count(), 1);
     let path = root.path().to_owned();
     root.close().unwrap();
     assert!(!path.exists());
+}
+
+#[test]
+fn launch_agent_preserves_private_stderr_and_rejects_unsafe_entries() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let state = root.path().join("state");
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let agent = ["launch-agent", "org.example.synthetic"];
+    let log = state.join("launchd.stderr.log");
+    let output = expect(&state, &agent, true, "<plist");
+    fs::write(&log, "existing diagnostics").unwrap();
+    let metadata = fs::metadata(&log).unwrap();
+    assert_eq!(expect(&state, &agent, true, "<plist"), output);
+    let after = fs::metadata(&log).unwrap();
+    assert_eq!(after.ino(), metadata.ino());
+    assert_eq!(after.modified().unwrap(), metadata.modified().unwrap());
+
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o644)).unwrap();
+    expect(&state, &agent, false, "private owner-only");
+    assert_eq!(fs::metadata(&log).unwrap().mode() & 0o777, 0o644);
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).unwrap();
+    let other = root.path().join("other");
+    fs::hard_link(&log, &other).unwrap();
+    expect(&state, &agent, false, "private owner-only");
+    fs::remove_file(&log).unwrap();
+    symlink(&other, &log).unwrap();
+    expect(&state, &agent, false, "private owner-only");
+    assert_eq!(fs::read_link(&log).unwrap(), other);
+    assert_eq!(fs::read(&other).unwrap(), b"existing diagnostics");
 }
 
 #[test]

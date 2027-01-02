@@ -3,7 +3,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::ErrorKind,
     os::unix::{
-        fs::{MetadataExt, OpenOptionsExt},
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
         net::SocketAddr,
     },
     path::{Path, PathBuf},
@@ -156,7 +156,7 @@ impl Drop for SnapshotFile {
     }
 }
 
-/// Render a per-user job without writing files or invoking launchctl.
+/// Prepare private stderr and render a per-user job without invoking launchctl.
 pub fn launch_agent(state: &Path, label: &str) -> Result<String> {
     ensure!(
         label.len() <= 128
@@ -185,14 +185,12 @@ pub fn launch_agent(state: &Path, label: &str) -> Result<String> {
         home.is_absolute() && home.is_dir(),
         "expected an absolute HOME directory"
     );
-    let log = state.join(DAEMON_LOG);
-    match fs::symlink_metadata(&log) {
-        Ok(metadata) => private_file(&log, &metadata)?,
-        Err(error) if error.kind() == ErrorKind::NotFound => (),
-        Err(error) => return Err(error.into()),
-    }
-    let [state, executable, home, log] = [state, executable, home, log].map(|path| xml_path(&path));
-    let (state, executable, home, log) = (state?, executable?, home?, log?);
+    let log_path = state.join(DAEMON_LOG);
+    let state = xml_path(&state)?;
+    let executable = xml_path(&executable)?;
+    let home = xml_path(&home)?;
+    let log = xml_path(&log_path)?;
+    prepare_stderr(&log_path).context("prepare private LaunchAgent stderr before bootstrap")?;
     Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -215,6 +213,28 @@ pub fn launch_agent(state: &Path, label: &str) -> Result<String> {
 </plist>
 "#
     ))
+}
+
+fn prepare_stderr(path: &Path) -> Result<()> {
+    // launchd may create StandardErrorPath before applying the job's umask.
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Ok(file) => file.set_permissions(fs::Permissions::from_mode(0o600))?,
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            let metadata = fs::symlink_metadata(path)?;
+            private_file(path, &metadata)?;
+            ensure!(
+                metadata.mode() & 0o777 == 0o600,
+                "existing LaunchAgent stderr must have mode 0600"
+            );
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
 }
 
 fn xml_path(path: &Path) -> Result<String> {
