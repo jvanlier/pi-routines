@@ -396,6 +396,25 @@ fn activation_changes_and_failed_commit_refresh_only_last_good_timers() {
 }
 
 #[test]
+fn durable_pause_does_not_consume_a_due_tick_on_restart() {
+    let mut h = Harness::new("2026-07-14T08:59:30Z");
+    let repo = h.repo("a");
+    weekday(&repo);
+    let mut engine = h.start();
+    engine.deploy("a", &repo).unwrap();
+    let (reply, result) = channel();
+    h.pass(&mut engine, "2026-07-14T08:59:31Z", Event::Pause { reply });
+    result.recv().unwrap().unwrap();
+    drop(engine);
+
+    let mut engine = h.start();
+    h.pass(&mut engine, "2026-07-14T09:00:00Z", Event::Wake);
+    assert!(h.launcher.calls.is_empty());
+    assert!(engine.store.routines().unwrap()[0].checkpoint.is_none());
+    assert_eq!(engine.timeout(), WALL_GUARD);
+}
+
+#[test]
 fn reversed_wall_deadline_and_guard_recheck_without_idle_sql_or_git() {
     let mut h = Harness::new("2026-07-13T08:59:30Z");
     let repo = h.repo("a");

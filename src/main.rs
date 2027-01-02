@@ -9,13 +9,15 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, SecondsFormat, Utc};
 use pi_routines::{
-    control::{self, Request},
+    control::{self, Offline, Request},
     definition::validate_file,
     render::preview_file,
 };
 
 const USAGE: &str = "usage: pi-routines COMMAND
-  daemon | list | status
+  daemon | list | status | launch-agent LABEL
+  maintenance pause | inspect | resume | cleanup [--apply]
+  maintenance backup FILE | restore FILE
   validate PATH | render FILE [--at TIME]
   deploy SOURCE PATH | run SOURCE:NAME [--at TIME]
   history [SOURCE:NAME] | logs ID | open ID | cancel ID
@@ -61,6 +63,33 @@ fn run(invoked_at: DateTime<Utc>) -> Result<bool> {
             #[cfg(not(target_os = "macos"))]
             bail!("daemon requires macOS and an owner-verified runner configuration");
         }
+        (Some("launch-agent"), [label]) => {
+            print!(
+                "{}",
+                control::launch_agent(&control::state_dir()?, &utf8(label)?)?
+            );
+            return Ok(true);
+        }
+        (Some("maintenance"), [action, rest @ ..]) => match (action.to_str().context(USAGE)?, rest)
+        {
+            ("pause", []) => Request::Pause {},
+            (action, rest) => {
+                let operation = match (action, rest) {
+                    ("inspect", []) => Offline::Inspect,
+                    ("resume", []) => Offline::Resume,
+                    ("cleanup", []) => Offline::Cleanup { apply: false },
+                    ("cleanup", [flag]) if flag == "--apply" => Offline::Cleanup { apply: true },
+                    ("backup", [file]) => Offline::Backup(Path::new(file)),
+                    ("restore", [file]) => Offline::Restore(Path::new(file)),
+                    _ => bail!("{USAGE}"),
+                };
+                println!(
+                    "{}",
+                    control::offline(&control::state_dir()?, operation, invoked_at)?.trim_end()
+                );
+                return Ok(true);
+            }
+        },
         (Some("validate"), [path]) => {
             validate(Path::new(path))?;
             return Ok(true);

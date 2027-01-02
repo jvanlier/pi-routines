@@ -95,6 +95,105 @@ fn transition(sequence: i64, to: Status, unresolved: bool) -> Evidence<'static> 
 }
 
 #[test]
+fn retention_boundaries_keep_recovery_evidence_and_schedule_state() {
+    let f = Fixture::new();
+    let mut store = f.seed();
+    const NOW: i64 = 10_000_000;
+    const LOG: i64 = NOW - 30 * 86_400;
+    const HISTORY: i64 = NOW - 90 * 86_400;
+    store
+        .0
+        .execute_batch("INSERT INTO checkpoints VALUES ('alpha', 'sample', 20);")
+        .unwrap();
+    let before = store.routines().unwrap();
+    for (name, status, unresolved, finalized, scope) in [
+        ("expired", 4, false, Some(HISTORY - 1), None),
+        ("boundary", 4, false, Some(HISTORY), None),
+        ("waiting", 2, false, None, None),
+        ("unresolved", 5, true, Some(HISTORY - 1), None),
+        (
+            "needs-disarm",
+            4,
+            false,
+            Some(HISTORY - 1),
+            Some("synthetic scope"),
+        ),
+        ("recent-resolution", 5, false, Some(HISTORY - 1), None),
+    ] {
+        store.0.execute(
+            "INSERT INTO executions (source, name, revision, definition, schedule, timezone, reference_at,
+                claimed_at, status, unresolved, intent_at, prompt_digest, finalized_at, dispatch_scope)
+             VALUES ('alpha', ?1, 'r1', 'synthetic', '* * * * *', 'UTC', 20, 20, ?2, ?3, 20, 'digest', ?4, ?5)",
+            params![name, status, unresolved, finalized, scope],
+        ).unwrap();
+    }
+    store
+        .0
+        .execute(
+            "INSERT INTO events VALUES
+         (1, 1, NULL, ?1, 'observation', NULL, 'expires with history'),
+         (2, 1, NULL, ?2, 'observation', NULL, 'expires as log'),
+         (2, 2, NULL, ?3, 'observation', NULL, 'keep at boundary'),
+         (2, 3, NULL, ?2, 'working', NULL, 'keep duration evidence'),
+         (3, 1, NULL, ?1, 'waiting', NULL, 'keep current wait episode'),
+         (4, 1, NULL, ?1, 'observation', NULL, 'keep unresolved evidence'),
+         (5, 1, NULL, ?1, 'observation', NULL, 'keep disarm evidence'),
+         (6, 1, NULL, ?3, 'resolved', 'uid:1', 'keep recent resolution audit')",
+            params![HISTORY - 1, LOG - 1, LOG],
+        )
+        .unwrap();
+    assert!(store.begin_notice(3, Notice::Wait(1), HISTORY).unwrap());
+
+    let preview = store.cleanup(NOW, false).unwrap();
+    assert_eq!((preview.executions, preview.events), (1, 1));
+    assert!(store.execution(1).unwrap().is_some());
+    assert_eq!(store.events(2).unwrap().len(), 3);
+    let cleanup = store.cleanup(NOW, true).unwrap();
+    assert_eq!((cleanup.executions, cleanup.events), (1, 1));
+    assert!(store.execution(1).unwrap().is_none());
+    assert!(store.events(1).unwrap().is_empty());
+    assert_eq!(
+        store
+            .events(2)
+            .unwrap()
+            .iter()
+            .map(|event| event.sequence)
+            .collect::<Vec<_>>(),
+        [2, 3]
+    );
+    for id in 3..=6 {
+        assert_eq!(store.events(id).unwrap().len(), 1);
+    }
+    assert!(
+        store
+            .pending_notices(NOW - 86_400)
+            .unwrap()
+            .iter()
+            .any(|notice| notice.execution == 3 && matches!(notice.notice, Notice::Reminder(1)))
+    );
+    assert_eq!(store.routines().unwrap(), before);
+}
+
+#[test]
+fn restore_migrates_an_older_copy_without_modifying_the_input() {
+    use super::maintenance::Mode;
+
+    let f = Fixture::new();
+    f.seed();
+    let conn = Connection::open(&f.db).unwrap();
+    conn.execute_batch("DROP TABLE maintenance; PRAGMA user_version = 5;")
+        .unwrap();
+    drop(conn);
+    let original = std::fs::read(&f.db).unwrap();
+    let output = f.root.path().join("restored.db");
+    Store::restore_into(&f.db, &output).unwrap();
+    assert_eq!(std::fs::read(&f.db).unwrap(), original);
+    let staged = Store::open_current(&output).unwrap();
+    assert!(staged.mode().unwrap() == Mode::Quarantined);
+    assert_eq!(staged.routines().unwrap().len(), 2);
+}
+
+#[test]
 fn deploy_is_qualified_atomic_and_idempotent_after_restart() {
     let f = Fixture::new();
     let mut store = f.seed();

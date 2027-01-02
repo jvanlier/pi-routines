@@ -40,7 +40,12 @@ pub(crate) fn inspect(store: &Store, query: Query, now: DateTime<Utc>) -> Result
             }
         }
         Query::Status => {
-            writeln!(out, "Daemon running at {}", now.to_rfc3339())?;
+            writeln!(
+                out,
+                "Ledger mode: {} at {}",
+                store.mode()?.label(),
+                now.to_rfc3339()
+            )?;
             let unsettled = store.unsettled()?;
             if unsettled.is_empty() {
                 writeln!(out, "No active, waiting or unresolved executions.")?;

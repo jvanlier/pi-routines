@@ -14,7 +14,7 @@ use super::{Daemon, private_directory, private_file};
 use crate::{
     interactive::runner::{Config, GuestScope, both, check_planned_path},
     notifications,
-    store::Store,
+    store::{Store, maintenance::Mode},
 };
 
 #[derive(Deserialize)]
@@ -73,7 +73,10 @@ pub fn run_native(state: &Path) -> Result<()> {
     ensure!(home.is_absolute(), "expected an absolute HOME");
     let daemon = Daemon::open(&state)?;
     let database = daemon.database().to_path_buf();
-    Store::open(&database)?;
+    ensure!(
+        Store::open(&database)?.mode()? != Mode::Quarantined,
+        "restored ledger is quarantined; daemon cannot open it"
+    );
     let config = Config {
         home,
         database: database.clone(),

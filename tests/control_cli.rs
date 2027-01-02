@@ -181,6 +181,225 @@ fn repo(root: &Path, side: &str) -> (PathBuf, String) {
 }
 
 #[test]
+fn backup_before_launch_restores_only_to_quarantine() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let state = root.path().join("state");
+    let backup_dir = root.path().join("backup");
+    let restored = root.path().join("restored");
+    for directory in [&backup_dir, &restored] {
+        fs::create_dir(directory).unwrap();
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let backup_path = backup_dir.join("snapshot.sqlite");
+    let backup = backup_path.to_str().unwrap();
+    let (repo, revision) = repo(root.path(), "original");
+    let worker = fake(&state);
+    expect(
+        &state,
+        &["deploy", "left", repo.to_str().unwrap()],
+        true,
+        &revision,
+    );
+    expect(
+        &state,
+        &["maintenance", "backup", backup],
+        false,
+        "already owns",
+    );
+    expect(&state, &["maintenance", "pause"], true, "paused durably");
+    expect(&state, &["run", "left:journal"], false, "paused");
+    drop(worker);
+    expect(
+        &state,
+        &["maintenance", "backup", backup],
+        true,
+        "standalone SQLite backup",
+    );
+    assert_eq!(
+        fs::metadata(&backup_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let original_backup = fs::read(&backup_path).unwrap();
+    let log_path = state.join("launchd.stderr.log");
+    let log = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&log_path)
+        .unwrap();
+    log.set_permissions(fs::Permissions::from_mode(0o600))
+        .unwrap();
+    log.set_times(fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
+        .unwrap();
+    drop(log);
+    let unrelated = state.join("synthetic-session.jsonl");
+    fs::write(&unrelated, "not managed by retention").unwrap();
+    expect(
+        &state,
+        &["maintenance", "cleanup"],
+        true,
+        "1 launchd stderr files",
+    );
+    assert!(log_path.is_file());
+    expect(
+        &state,
+        &["maintenance", "cleanup", "--apply"],
+        true,
+        "1 launchd stderr files",
+    );
+    assert!(!log_path.exists());
+    assert!(unrelated.is_file());
+    expect(
+        &state,
+        &["maintenance", "backup", backup],
+        false,
+        "without overwriting",
+    );
+    assert_eq!(fs::read(&backup_path).unwrap(), original_backup);
+    assert_eq!(fs::read_dir(&backup_dir).unwrap().count(), 1);
+
+    let worker = fake(&state);
+    expect(&state, &["status"], true, "Ledger mode: paused");
+    expect(&state, &["run", "left:journal"], false, "paused");
+    drop(worker);
+    expect(&state, &["maintenance", "resume"], true, "unpaused");
+    let worker = fake(&state);
+    expect(&state, &["run", "left:journal"], true, "Execution 1");
+    drop(worker);
+
+    expect(
+        &state,
+        &["maintenance", "restore", backup],
+        false,
+        "fresh private state",
+    );
+    expect(
+        &restored,
+        &["maintenance", "restore", backup],
+        true,
+        "in quarantine",
+    );
+    expect(&restored, &["maintenance", "inspect"], true, &revision);
+    expect(
+        &restored,
+        &["maintenance", "inspect"],
+        true,
+        "No active, waiting or unresolved",
+    );
+    expect(
+        &restored,
+        &["maintenance", "resume"],
+        false,
+        "original ledger paused",
+    );
+    let quarantined = Daemon::open(&restored).unwrap().run(Fake {
+        state: restored.clone(),
+    });
+    assert!(quarantined.unwrap_err().to_string().contains("quarantined"));
+    assert!(!restored.join("control.sock").exists());
+    assert!(!restored.join("synthetic-dispatches").exists());
+
+    let worker = fake(&state);
+    expect(
+        &state,
+        &["logs", "1"],
+        true,
+        "restart: launch remains unconfirmed",
+    );
+    expect(
+        &state,
+        &["run", "left:journal"],
+        false,
+        "Blocked by execution 1",
+    );
+    assert_eq!(
+        fs::read_to_string(state.join("synthetic-dispatches")).unwrap(),
+        "left:journal 1\n"
+    );
+    drop(worker);
+    let path = root.path().to_owned();
+    root.close().unwrap();
+    assert!(!path.exists());
+}
+
+#[test]
+fn maintenance_refuses_backup_and_resume_while_headless_is_unsettled() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let state = root.path().join("state");
+    let (repo, _) = repo(root.path(), "headless");
+    fs::write(
+        repo.join("routines/journal.md"),
+        BODY.replace(
+            "cwd = '/synthetic'",
+            "cwd = '/synthetic'\ninteractive = false",
+        ),
+    )
+    .unwrap();
+    let revision = commit(&repo);
+    let worker = fake(&state);
+    expect(
+        &state,
+        &["deploy", "left", repo.to_str().unwrap()],
+        true,
+        &revision,
+    );
+    expect(&state, &["run", "left:journal"], true, "Execution 1");
+    expect(&state, &["maintenance", "pause"], true, "paused durably");
+    drop(worker);
+    let backup = root.path().join("not-created.sqlite");
+    expect(
+        &state,
+        &["maintenance", "backup", backup.to_str().unwrap()],
+        false,
+        "headless execution 1 is active or unresolved",
+    );
+    expect(
+        &state,
+        &["maintenance", "resume"],
+        false,
+        "headless execution 1 is active or unresolved",
+    );
+    assert!(!backup.exists());
+}
+
+#[test]
+fn launch_agent_is_data_only_with_escaped_private_paths() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let state = root.path().join("state & <private>");
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+    expect(
+        &state,
+        &["launch-agent", "org.example.synthetic"],
+        false,
+        "private",
+    );
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let link = root.path().join("redirected");
+    std::os::unix::fs::symlink(&state, &link).unwrap();
+    expect(
+        &link,
+        &["launch-agent", "org.example.synthetic"],
+        false,
+        "not a symlink",
+    );
+    expect(&state, &["launch-agent", "bad/label"], false, "reverse-DNS");
+    let plist = expect(
+        &state,
+        &["launch-agent", "org.example.synthetic"],
+        true,
+        "state &amp; &lt;private&gt;",
+    );
+    assert!(plist.contains("<string>daemon</string>"));
+    assert!(plist.contains("<key>LimitLoadToSessionType</key><string>Aqua</string>"));
+    assert!(plist.contains("<key>Umask</key><integer>63</integer>"));
+    assert!(!plist.contains("KeepAlive"));
+    assert_eq!(fs::read_dir(&state).unwrap().count(), 0);
+    let path = root.path().to_owned();
+    root.close().unwrap();
+    assert!(!path.exists());
+}
+
+#[test]
 fn commands_isolate_deployments_and_never_replay() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let state = root.path().join("state");
