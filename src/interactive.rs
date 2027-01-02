@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(target_os = "macos")]
 pub mod desktop;
 #[cfg(target_os = "macos")]
+pub(crate) mod headless;
+#[cfg(target_os = "macos")]
 mod monitor;
 #[cfg(target_os = "macos")]
 pub mod runner;
@@ -199,6 +201,19 @@ pub fn preflight<'a>(
         !definition.space.trim().is_empty() && !definition.space.chars().any(char::is_control),
         "space: expected a nonblank name without control characters"
     );
+    let (cwd, selectors) = checked_inputs(definition, home, pi_enable)?;
+    Ok(Preflight {
+        cwd,
+        space: &definition.space,
+        selectors,
+    })
+}
+
+pub(crate) fn checked_inputs(
+    definition: &Definition,
+    home: Option<&Path>,
+    pi_enable: Option<&OsStr>,
+) -> Result<(PathBuf, Selectors)> {
     ensure!(
         pi_enable.is_none(),
         "enable: inherited PI_ENABLE is not permitted"
@@ -229,13 +244,8 @@ pub fn preflight<'a>(
     );
     let cwd = fs::canonicalize(expanded).context("cwd: cannot resolve requested directory")?;
     ensure!(cwd.is_dir(), "cwd: requested path is not a directory");
-    ensure!(cwd.to_str().is_some(), "cwd: Desktop requires a UTF-8 path");
-
-    Ok(Preflight {
-        cwd,
-        space: &definition.space,
-        selectors,
-    })
+    ensure!(cwd.to_str().is_some(), "cwd: expected a UTF-8 path");
+    Ok((cwd, selectors))
 }
 
 #[cfg(test)]

@@ -113,6 +113,10 @@ struct State {
     startup_deadline: Option<i64>,
     #[serde(default)]
     trust_since: Option<i64>,
+    #[serde(default)]
+    runtime_limit: Option<i64>,
+    #[serde(default)]
+    runtime_deadline: Option<i64>,
 }
 
 impl State {
@@ -136,8 +140,10 @@ impl State {
             last_at: at,
             phase: Phase::Unknown,
             timing: Timing::default(),
-            startup_deadline: interactive.then(|| at.saturating_add(600)),
+            startup_deadline: Some(at.saturating_add(600)),
             trust_since: None,
+            runtime_limit: None,
+            runtime_deadline: None,
         }
     }
 
@@ -282,7 +288,12 @@ impl State {
                             .is_some_and(|deadline| input.at >= deadline),
                     "startup budget has not expired"
                 );
-                return Ok(Decision::fail("interactive startup timed out", true));
+                let detail = if self.interactive {
+                    "interactive startup timed out"
+                } else {
+                    "headless startup timed out"
+                };
+                return Ok(Decision::fail(detail, true));
             }
             AttachmentTimeout => {
                 return Ok(Decision::fail("Pi runtime attachment timed out", true));
@@ -334,7 +345,12 @@ impl State {
                     self.trust_since.is_none(),
                     "turn began before the observed trust wait ended"
                 );
-                self.timing.first_work_at.get_or_insert(input.at);
+                if self.timing.first_work_at.is_none() {
+                    self.timing.first_work_at = Some(input.at);
+                    self.runtime_deadline = self
+                        .runtime_limit
+                        .map(|limit| input.at.saturating_add(limit));
+                }
                 self.startup_deadline = None;
                 if self.question {
                     Decision::note("turn while waiting")
@@ -431,6 +447,7 @@ impl State {
                                 Decision::note("awaiting clean exit")
                             }
                         }
+                        None if !self.interactive => Decision::fail("missing outcome report", true),
                         _ => self.wait(),
                     }
                 }
@@ -517,8 +534,12 @@ impl Store {
             execution.status == Status::Starting && load(&tx, id)?.is_none(),
             "assignment cannot be armed"
         );
-        let interactive =
-            crate::definition::parse(execution.definition.body.as_bytes())?.interactive;
+        let definition = crate::definition::parse(execution.definition.body.as_bytes())?;
+        let runtime_limit = definition.timeout.map(|duration| {
+            // Lifecycle observations and deadlines use whole UTC seconds.
+            let seconds = duration.as_secs() + u64::from(duration.subsec_nanos() > 0);
+            i64::try_from(seconds).expect("validated headless duration")
+        });
         check_mount(&tx, mount)?;
         let channel = Channel::create(mount)?;
         tx.execute(
@@ -527,13 +548,37 @@ impl Store {
                 id,
                 channel.token,
                 serde_json::to_string(&State {
-                    startup_deadline: interactive.then(|| execution.claimed_at.saturating_add(600)),
-                    ..State::new(interactive, intent, channel.loader.clone())
+                    startup_deadline: Some(execution.claimed_at.saturating_add(600)),
+                    runtime_limit,
+                    ..State::new(definition.interactive, intent, channel.loader.clone())
                 })?
             ],
         )?;
         tx.commit()?;
         Ok(channel)
+    }
+
+    /// Only a pre-arm rejection may finish an unowned assignment. Serialize
+    /// with arming so a competing launch callback cannot release its claim.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn reject_unarmed(&mut self, id: i64, at: i64, detail: &str) -> Result<()> {
+        let tx = self.0.transaction_with_behavior(Immediate)?;
+        if status(&tx, id)? == Status::Starting && load(&tx, id)?.is_none() {
+            Self::stage_next(
+                &tx,
+                id,
+                None,
+                at,
+                EventKind::Transition {
+                    to: Status::Failed,
+                    unresolved: false,
+                },
+                detail,
+                false,
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Reopen host state without rearming. If the last collector died after the
@@ -602,6 +647,10 @@ impl Store {
                 state.startup_deadline
             }
         }))
+    }
+
+    pub fn outcome_runtime_deadline(&self, id: i64) -> Result<Option<i64>> {
+        Ok(load(&self.0, id)?.and_then(|(_, state)| state.runtime_deadline))
     }
 
     pub fn outcome_timing(&self, id: i64) -> Result<Option<Timing>> {

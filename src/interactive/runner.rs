@@ -219,16 +219,7 @@ impl InteractiveLauncher {
                 || (fixture_move.is_none() && expected_home.is_none()),
             "repository approvals are not allowed in fixture mode"
         );
-        let database = config.database.canonicalize()?;
-        let parent = database
-            .parent()
-            .context("missing private database directory")?;
-        let metadata = fs::metadata(parent)?;
-        // SAFETY: geteuid has no preconditions.
-        ensure!(
-            metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o077 == 0,
-            "database directory is not private"
-        );
+        let database = private_database(&config.database)?;
         let mut store = Store::open(&database)?;
         let pivm = config.pivm.canonicalize()?;
         let (queue, receiver) = mpsc::sync_channel::<Job>(32);
@@ -450,8 +441,22 @@ pub(super) fn clean_absolute(path: &Path) -> bool {
             .any(|part| matches!(part, std::path::Component::ParentDir))
 }
 
+pub(super) fn private_database(database: &Path) -> Result<PathBuf> {
+    let database = database.canonicalize()?;
+    let parent = database
+        .parent()
+        .context("missing private database directory")?;
+    let metadata = fs::metadata(parent)?;
+    // SAFETY: geteuid has no preconditions.
+    ensure!(
+        metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o077 == 0,
+        "database directory is not private"
+    );
+    Ok(database)
+}
+
 impl GuestScope {
-    fn validate(&mut self, cwd: &Path, database: &Path) -> Result<()> {
+    pub(super) fn validate(&mut self, cwd: &Path, database: &Path) -> Result<()> {
         self.workspace = self.workspace.canonicalize()?;
         ensure!(
             cwd.starts_with(&self.workspace) && cwd.canonicalize()?.as_path() == cwd,
@@ -673,6 +678,63 @@ impl GuestScope {
         );
         guest_identity(&bytes)
     }
+
+    /// Confirm only the previously verified guest process is no longer running.
+    /// A failed probe (including a stopped/unreachable VM) is not confirmation.
+    pub(super) fn guest_stopped(&self, pid: u32, identity: &str) -> Result<bool> {
+        let (boot, start) = identity
+            .split_once(':')
+            .context("invalid process identity")?;
+        let script = r#"
+            pid=$1 expected_boot=$2 expected_start=$3
+            test -r /proc/self/stat
+            boot=$(cat /proc/sys/kernel/random/boot_id)
+            printf '%s\n' "$boot" | grep -Eq '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+            if test "$boot" != "$expected_boot"; then printf 'stopped\n'; exit 0; fi
+            if ! test -d "/proc/$pid"; then printf 'stopped\n'; exit 0; fi
+            stat=$(awk '{sub(/^.*\) /, ""); print $1, $20}' "/proc/$pid/stat")
+            set -- $stat
+            test "$#" -eq 2
+            case $2 in ''|*[!0-9]*) exit 1 ;; esac
+            if test "$1" = Z || test "$2" != "$expected_start"; then
+                printf 'stopped\n'
+            else
+                printf 'running\n'
+            fi
+        "#;
+        let home = format!(
+            "LIMA_HOME={}",
+            self.lima_home.to_str().context("invalid Lima home")?
+        );
+        let (status, bytes) = bounded_command_for(
+            Path::new("/usr/bin/env"),
+            &[
+                &home,
+                self.limactl.to_str().context("invalid Lima executable")?,
+                "shell",
+                "--start=false",
+                "--tty=false",
+                "--workdir",
+                "/",
+                &self.instance,
+                "--",
+                "/bin/sh",
+                "-ec",
+                script,
+                "sh",
+                &pid.to_string(),
+                boot,
+                start,
+            ],
+            OBSERVATION_TIMEOUT,
+        )?;
+        ensure!(status.success(), "guest cleanup could not be verified");
+        match bytes.as_slice() {
+            b"stopped\n" => Ok(true),
+            b"running\n" => Ok(false),
+            _ => anyhow::bail!("invalid guest cleanup response"),
+        }
+    }
 }
 
 fn guest_identity(bytes: &[u8]) -> Result<String> {
@@ -723,6 +785,10 @@ fn scoped_path(path: &Path, from: &Path, to: &Path) -> Result<PathBuf> {
     let relative = path.strip_prefix(from).context(ObservationLoss::Evidence(
         "path outside verified guest mount scope",
     ))?;
+    // Joining an empty path appends a slash that /proc/<pid>/cwd does not report.
+    if relative.as_os_str().is_empty() {
+        return Ok(to.to_path_buf());
+    }
     Ok(to.join(relative))
 }
 
