@@ -19,6 +19,9 @@ const MIGRATIONS: &[&str] = &[
     include_str!("store/004.sql"),
 ];
 
+#[path = "store/notices.rs"]
+pub(crate) mod notices;
+
 #[path = "store/outcomes/mod.rs"]
 pub mod outcomes;
 
@@ -879,6 +882,11 @@ impl Store {
     pub fn begin_notice(&mut self, id: i64, notice: Notice, at: i64) -> Result<bool> {
         let (kind, episode) = notice.key();
         let tx = self.0.transaction_with_behavior(Immediate)?;
+        if matches!(notice, Notice::Wait(_) | Notice::Reminder(_))
+            && !notices::is_current_wait(&tx, id, episode)?
+        {
+            return Ok(false);
+        }
         let inserted = tx.execute(
             "INSERT INTO notifications (execution, kind, episode, attempted_at) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(execution, kind, episode) DO NOTHING",

@@ -488,9 +488,10 @@ fn restart_preserves_evidence_exclusion_and_notification_keys() {
     store
         .record(id, transition(4, Status::Waiting, false))
         .unwrap();
-    assert!(store.begin_notice(id, Notice::Wait(1), 28).unwrap());
-    assert!(store.finish_notice(id, Notice::Wait(1), true).unwrap());
-    assert!(store.begin_notice(id, Notice::Reminder(1), 29).unwrap());
+    assert!(!store.begin_notice(id, Notice::Wait(1), 28).unwrap());
+    assert!(store.begin_notice(id, Notice::Wait(4), 28).unwrap());
+    assert!(store.finish_notice(id, Notice::Wait(4), true).unwrap());
+    assert!(store.begin_notice(id, Notice::Reminder(4), 29).unwrap());
     store
         .record(id, transition(5, Status::Stopping, false))
         .unwrap();
@@ -527,17 +528,17 @@ fn restart_preserves_evidence_exclusion_and_notification_keys() {
         matches!(f.deploy(&mut store, "alpha", "r3", &[], 30), Err(Error::RemovalBlocked { execution, .. }) if execution == id)
     );
     assert!(!store.authorize_launch(id, "digest", 30).unwrap());
-    assert!(!store.begin_notice(id, Notice::Wait(1), 30).unwrap());
-    assert!(!store.begin_notice(id, Notice::Reminder(1), 30).unwrap());
+    assert!(!store.begin_notice(id, Notice::Wait(4), 30).unwrap());
+    assert!(!store.begin_notice(id, Notice::Reminder(4), 30).unwrap());
     assert_eq!(
-        store.delivery(id, Notice::Wait(1)).unwrap(),
+        store.delivery(id, Notice::Wait(4)).unwrap(),
         Some(Delivery::Delivered)
     );
     assert_eq!(
-        store.delivery(id, Notice::Reminder(1)).unwrap(),
+        store.delivery(id, Notice::Reminder(4)).unwrap(),
         Some(Delivery::Attempted)
     );
-    assert_eq!(store.delivery(id, Notice::Reminder(2)).unwrap(), None);
+    assert_eq!(store.delivery(id, Notice::Reminder(1)).unwrap(), None);
     assert_eq!(
         store.delivery(id, Notice::Failure).unwrap(),
         Some(Delivery::Failed)
