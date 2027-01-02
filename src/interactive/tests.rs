@@ -289,6 +289,19 @@ fn wrapper_refuses_a_mismatched_digest_and_stopped_assignment() {
         );
         terminal_ref(&mut store, &pending, "t1", 1).unwrap();
         if stopping {
+            #[cfg(target_os = "macos")]
+            {
+                assert!(
+                    store
+                        .reserve_dispatch(pending.execution, "synthetic scope")
+                        .unwrap()
+                );
+                assert_eq!(
+                    store.cancel(pending.execution, 21, true).unwrap(),
+                    crate::store::Cancellation::Stopping
+                );
+            }
+            #[cfg(not(target_os = "macos"))]
             store
                 .record(
                     pending.execution,

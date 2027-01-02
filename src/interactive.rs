@@ -12,9 +12,11 @@ use serde::{Deserialize, Serialize};
 #[cfg(target_os = "macos")]
 pub mod desktop;
 #[cfg(target_os = "macos")]
-pub(crate) mod headless;
+pub mod headless;
 #[cfg(target_os = "macos")]
 mod monitor;
+#[cfg(target_os = "macos")]
+mod recovery;
 #[cfg(target_os = "macos")]
 pub mod runner;
 #[cfg(target_os = "macos")]

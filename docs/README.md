@@ -20,4 +20,6 @@ Experiment: [scoped outcomes and headless lifecycle](experiments/outcomes.md).
 
 Experiment: [one-shot Desktop wrapper and interactive runtime rebuild](experiments/desktop-wrapper.md) (two disposable assignments, no production activation).
 
+Experiment: [live reconciliation and stop gates](experiments/reconciliation.md) (disposable Desktop and headless assignments).
+
 No hosted availability: the Mac cannot run or notify while off. No workflow dependencies, historical backfill engine, automatic worktree management, global queue, web UI or remote notification service in the initial scope.

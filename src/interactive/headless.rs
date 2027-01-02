@@ -21,13 +21,14 @@ use serde_json::{Value, json};
 use self::process::{Input, POLL, Process};
 use super::{
     Selectors, checked_inputs,
+    recovery::{self, GuestIdentity, Scope as LaunchScope},
     runner::{GuestScope, now, private_database},
     wrapper::validate_prompt,
 };
 use crate::{
-    scheduler::{Launch, LaunchFailure, Launcher, prompt_digest},
+    scheduler::{Launch, LaunchFailure, Launcher, Liveness, Recovery, prompt_digest},
     store::{
-        EventKind, Status, Store,
+        EventKind, Execution, Status, Store,
         outcomes::{Applied, Channel, Observation, Signal},
     },
 };
@@ -59,6 +60,31 @@ impl<I: Launcher, H: Launcher> Launcher for ModeLauncher<I, H> {
             self.interactive.launch(launch)
         } else {
             self.headless.launch(launch)
+        }
+    }
+
+    fn dispatch_is_fenced(&self) -> bool {
+        self.interactive.dispatch_is_fenced() && self.headless.dispatch_is_fenced()
+    }
+
+    fn recover(&mut self, store: &mut Store, row: &Execution) -> Result<Recovery> {
+        match crate::definition::parse(row.definition.body.as_bytes()) {
+            Ok(definition) if definition.interactive => self.interactive.recover(store, row),
+            Ok(_) => self.headless.recover(store, row),
+            Err(_) => Ok(Recovery::Unknown),
+        }
+    }
+
+    fn repair_finalized(&mut self, store: &mut Store) -> Result<()> {
+        self.interactive.repair_finalized(store)?;
+        self.headless.repair_finalized(store)
+    }
+
+    fn liveness(&mut self, store: &Store, row: &Execution) -> Liveness {
+        match crate::definition::parse(row.definition.body.as_bytes()) {
+            Ok(definition) if definition.interactive => self.interactive.liveness(store, row),
+            Ok(_) => self.headless.liveness(store, row),
+            Err(_) => Liveness::Unknown,
         }
     }
 }
@@ -120,6 +146,169 @@ impl Launcher for HeadlessLauncher {
             .map_err(|_| LaunchFailure::NotStarted)?;
         Ok(())
     }
+
+    fn dispatch_is_fenced(&self) -> bool {
+        true
+    }
+
+    fn repair_finalized(&mut self, store: &mut Store) -> Result<()> {
+        recovery::repair_finalized(store)
+    }
+
+    fn liveness(&mut self, store: &Store, row: &Execution) -> Liveness {
+        let original = recovery::liveness(store, row);
+        if original != Liveness::Unknown || GuestIdentity::load(store, row.id).is_ok() {
+            return original;
+        }
+        let probe = || -> Result<Liveness> {
+            let scope = LaunchScope::load(store, row.id)?;
+            identify_ready_guest(store, row.id, &scope)?;
+            Ok(Liveness::Live)
+        };
+        probe().unwrap_or(Liveness::Unknown)
+    }
+
+    fn recover(&mut self, store: &mut Store, row: &Execution) -> Result<Recovery> {
+        if !store.dispatched(row.id)? {
+            return Ok(Recovery::NotLaunched);
+        }
+        let Ok(scope) = LaunchScope::load(store, row.id) else {
+            return Ok(Recovery::Unknown);
+        };
+        let id = row.id;
+        let identity = GuestIdentity::load(store, id).or_else(|_| {
+            // No RPC input was sent without a durable pin. An exact ready PID
+            // plus matching live loader ancestry can still identify the guest.
+            let identity = identify_ready_guest(store, id, &scope)?;
+            store.pin_guest(id, &serde_json::to_string(&identity)?)?;
+            Ok::<_, anyhow::Error>(identity)
+        });
+        let Ok(identity) = identity else {
+            return Ok(Recovery::Unknown);
+        };
+        match identity.liveness(&scope.guest) {
+            Liveness::Absent => {
+                let _ = store
+                    .reopen_outcomes(id, &scope.guest.workspace)
+                    .and_then(|channel| channel.disarm());
+                Ok(Recovery::Absent)
+            }
+            Liveness::Unknown => Ok(Recovery::Unknown),
+            Liveness::Live => {
+                let mut store = Store::open(&self.config.database)?;
+                let stopped = self.stopped.clone();
+                thread::Builder::new()
+                    .name(format!("headless-recovered-{id}"))
+                    .spawn(move || {
+                        if watch_recovered(&mut store, id, &scope.guest, &identity, &stopped)
+                            .is_err()
+                        {
+                            let _ = store.record_monitor_fault(
+                                id,
+                                now(),
+                                "recovered headless observation failed",
+                            );
+                        }
+                        if store
+                            .execution(id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|row| !row.status.active())
+                        {
+                            let _ = store.reopen_outcomes(id, &scope.guest.workspace);
+                        }
+                    })?;
+                Ok(Recovery::Watching)
+            }
+        }
+    }
+}
+
+fn identify_ready_guest(store: &Store, id: i64, scope: &LaunchScope) -> Result<GuestIdentity> {
+    let channel = store.inspect_outcomes(id, &scope.guest.workspace)?;
+    let ready = channel
+        .headless_identity()?
+        .context("missing startup identity")?;
+    let loader = scope.guest.guest_loader(&channel.headless_extension()?)?;
+    let cwd = scope.guest.guest_loader(&scope.cwd)?;
+    GuestIdentity::bind(&scope.guest, ready.pid, &cwd, &loader)
+}
+
+fn watch_recovered(
+    store: &mut Store,
+    id: i64,
+    scope: &GuestScope,
+    identity: &GuestIdentity,
+    stopped: &AtomicBool,
+) -> Result<()> {
+    // The old pipe and exit status cannot be recovered. Monitor the original
+    // guest, but never manufacture clean exit from a sealed outcome or absence.
+    let mut missed_probes = 0;
+    while !stopped.load(Ordering::Acquire) {
+        let row = store
+            .execution(id)?
+            .context("missing recovered assignment")?;
+        if !row.status.active() {
+            break;
+        }
+        let at = now();
+        let timeout = if store
+            .outcome_startup_deadline(id)?
+            .is_some_and(|deadline| at >= deadline)
+        {
+            Some(Fault::Startup)
+        } else if store
+            .outcome_runtime_deadline(id)?
+            .is_some_and(|deadline| at >= deadline)
+        {
+            Some(Fault::Runtime)
+        } else {
+            None
+        };
+        if row.status == Status::Stopping || timeout.is_some() {
+            let confirmed = identity.stop_headless(scope);
+            let detail = timeout.map_or(
+                if confirmed {
+                    "headless cancellation: original guest verified stopped"
+                } else {
+                    "headless cancellation: guest stop unconfirmed"
+                },
+                Fault::detail,
+            );
+            if confirmed {
+                store.finish_stopped(id, now(), detail)?;
+            } else {
+                store.record_monitor_fault(id, now(), detail)?;
+            }
+            break;
+        }
+        match identity.liveness(scope) {
+            Liveness::Live => missed_probes = 0,
+            Liveness::Absent => {
+                store.finish_stopped(
+                    id,
+                    now(),
+                    "headless interrupted: original guest verified absent",
+                )?;
+                break;
+            }
+            Liveness::Unknown => {
+                missed_probes += 1;
+                if missed_probes < 3 {
+                    thread::sleep(Duration::from_secs(1));
+                    continue;
+                }
+                store.record_monitor_fault(
+                    id,
+                    now(),
+                    "headless interrupted: original guest liveness unconfirmed",
+                )?;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    Ok(())
 }
 
 struct Job {
@@ -164,12 +353,24 @@ impl Job {
                 .map_err(|_| Fault::Storage)?
                 .ok_or(Fault::Storage)?;
             check_startup(deadline, now(), stopped)?;
+            let launch_scope = LaunchScope {
+                guest,
+                cwd: self.cwd.clone(),
+                original_repo: None,
+            };
+            let serialized = serde_json::to_string(&launch_scope).map_err(|_| Fault::Storage)?;
+            if !store
+                .reserve_dispatch(self.id, &serialized)
+                .map_err(|_| Fault::Storage)?
+            {
+                return Ok(());
+            }
             let mut command = command(config, &self.cwd, &loader, &self.selectors);
             let mut process =
                 Process::spawn(&mut command, &mut attempted).map_err(|_| Fault::Transport)?;
             let mut collector = Collector::new(self.id, armed, deadline, intent);
             let mut run = GuestRun {
-                scope: &guest,
+                scope: &launch_scope.guest,
                 cwd: &guest_cwd,
                 loader: &loader,
                 identity: None,
@@ -189,7 +390,31 @@ impl Job {
             }
             // Corroborate exit independently. Never infer absence from the host
             // process, a transport error, or an unreachable Lima instance.
-            let cleaned = run.confirm_stop();
+            let cancelled = outcome == Err(Fault::Cancelled)
+                || store
+                    .execution(self.id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|row| row.status == Status::Stopping);
+            let cleaned = if cancelled || matches!(outcome, Err(Fault::Startup | Fault::Runtime)) {
+                run.identity
+                    .as_ref()
+                    .is_some_and(|identity| identity.stop_headless(run.scope))
+            } else {
+                run.identity
+                    .as_ref()
+                    .is_some_and(|identity| identity.confirm_absent(run.scope))
+            };
+            if cancelled && cleaned {
+                store
+                    .finish_stopped(
+                        self.id,
+                        now(),
+                        "headless cancellation: original guest verified stopped",
+                    )
+                    .map_err(|_| Fault::Storage)?;
+                return Ok(());
+            }
             run.save_session(&collector, &mut store);
             let outcome = outcome.and_then(|status| {
                 collector.check_deadline(now())?;
@@ -257,6 +482,7 @@ enum Fault {
     Startup,
     Runtime,
     Stopped,
+    Cancelled,
     Transport,
     Protocol,
     Scope,
@@ -277,6 +503,7 @@ impl Fault {
             Self::Startup => "headless startup timed out",
             Self::Runtime => "headless runtime timed out",
             Self::Stopped => "headless monitor shut down",
+            Self::Cancelled => "headless cancellation: guest stop unconfirmed",
             Self::Transport => "headless RPC transport failed",
             Self::Protocol => "invalid headless RPC evidence",
             Self::Scope => "headless guest or session correlation failed",
@@ -532,7 +759,7 @@ struct GuestRun<'a> {
     scope: &'a GuestScope,
     cwd: &'a Path,
     loader: &'a Path,
-    identity: Option<(u32, String)>,
+    identity: Option<GuestIdentity>,
     host_file: Option<PathBuf>,
     session_recorded: bool,
 }
@@ -546,12 +773,12 @@ fn drive(
     stopped: &AtomicBool,
 ) -> Result<ExitStatus, Fault> {
     process.send(json!({"id":"state", "type":"get_state"}), || {
-        collector.check(now(), stopped)
+        check_control(store, collector, stopped)
     })?;
     let mut prompt = Some(prompt);
     let mut closing = None;
     loop {
-        collector.check(now(), stopped)?;
+        check_control(store, collector, stopped)?;
         if closing.is_some_and(|until| Instant::now() >= until) {
             return Err(Fault::Cleanup);
         }
@@ -584,7 +811,7 @@ fn drive(
                     let message = prompt.take().ok_or(Fault::Protocol)?;
                     process.send(
                         json!({"id":"prompt", "type":"prompt", "message":message}),
-                        || collector.check(now(), stopped),
+                        || check_control(store, collector, stopped),
                     )?;
                 } else {
                     collector.frame(store, now(), &frame)?;
@@ -601,23 +828,22 @@ fn drive(
     }
 }
 
-impl GuestRun<'_> {
-    fn confirm_stop(&self) -> bool {
-        let Some((pid, key)) = &self.identity else {
-            return false;
-        };
-        // Bounded retries give the in-guest RPC shutdown time to settle.
-        for probe in 0..3 {
-            if probe > 0 {
-                thread::sleep(Duration::from_millis(250));
-            }
-            if matches!(self.scope.guest_stopped(*pid, key), Ok(true)) {
-                return true;
-            }
-        }
-        false
+fn check_control(
+    store: &Store,
+    collector: &Collector<'_>,
+    stopped: &AtomicBool,
+) -> Result<(), Fault> {
+    let row = store
+        .execution(collector.id)
+        .map_err(|_| Fault::Storage)?
+        .ok_or(Fault::Storage)?;
+    if row.status == Status::Stopping {
+        return Err(Fault::Cancelled);
     }
+    collector.check(now(), stopped)
+}
 
+impl GuestRun<'_> {
     fn attach(
         &mut self,
         collector: &mut Collector<'_>,
@@ -633,12 +859,17 @@ impl GuestRun<'_> {
         if ready.session != state.session_id {
             return Err(Fault::Scope);
         }
-        let key = self
-            .scope
-            .guest_process(ready.pid, self.cwd, self.loader)
+        let identity = GuestIdentity::bind(self.scope, ready.pid, self.cwd, self.loader)
             .map_err(|_| Fault::Scope)?;
-        let reference = format!("pivm:{}:{}:{key}", self.scope.instance, ready.pid);
-        self.identity = Some((ready.pid, key));
+        let reference = format!(
+            "pivm:{}:{}:{}",
+            self.scope.instance, ready.pid, identity.key
+        );
+        let serialized = serde_json::to_string(&identity).map_err(|_| Fault::Storage)?;
+        store
+            .pin_guest(collector.id, &serialized)
+            .map_err(|_| Fault::Storage)?;
+        self.identity = Some(identity);
         self.host_file = Some(
             self.scope
                 .host_session(&state.session_file)
@@ -687,7 +918,7 @@ impl GuestRun<'_> {
             || self
                 .identity
                 .as_ref()
-                .is_none_or(|(pid, _)| *pid != ready.pid)
+                .is_none_or(|identity| identity.pid != ready.pid)
         {
             return Err(Fault::Scope);
         }

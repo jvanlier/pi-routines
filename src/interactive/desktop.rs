@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
@@ -32,7 +32,7 @@ pub struct Desktop {
     gui: Option<ProcessIdentity>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct CoreGeneration {
     id: String,
     pid: i32,
@@ -40,6 +40,15 @@ struct CoreGeneration {
 }
 
 type ProcessIdentity = (i32, (u64, u64));
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct TerminalIdentity {
+    socket: PathBuf,
+    generation: CoreGeneration,
+    address: String,
+    pid: i32,
+    created_ms: i64,
+}
 
 #[derive(Deserialize)]
 pub struct Allocation {
@@ -70,6 +79,10 @@ pub struct ProgramStatus {
 }
 
 impl ProgramStatus {
+    pub(super) fn is_pi_settled(&self) -> bool {
+        self.app.as_deref() == Some("pi") && matches!(self.state.as_str(), "idle" | "done")
+    }
+
     pub fn is_project_trust(&self) -> bool {
         self.state == "blocked"
             && self.app.as_deref() == Some("pi")
@@ -79,6 +92,35 @@ impl ProgramStatus {
 }
 
 impl Desktop {
+    pub(super) fn pin(&self, terminal: &Terminal) -> TerminalIdentity {
+        TerminalIdentity {
+            socket: self.core_socket.clone(),
+            generation: self.generation.clone(),
+            address: terminal.address.clone(),
+            pid: terminal.pid,
+            created_ms: terminal.created_ms,
+        }
+    }
+
+    pub(super) fn reattach(pin: TerminalIdentity) -> Result<(Self, Terminal)> {
+        // Observe only the saved Core generation. No Desktop CLI, GUI check,
+        // allocation or restoration is needed to monitor an existing tab.
+        let desktop = Self {
+            app: PathBuf::new(),
+            core_socket: pin.socket,
+            generation: pin.generation,
+            gui: None,
+        };
+        let terminal = desktop.observe_terminal(&pin.address)?;
+        ensure!(
+            terminal.pid == pin.pid
+                && terminal.created_ms == pin.created_ms
+                && !terminal.keep
+                && terminal.state == "live",
+            ObservationLoss::Identity
+        );
+        Ok((desktop, terminal))
+    }
     pub(super) fn connect(
         app: PathBuf,
         core_socket: &Path,
@@ -146,7 +188,7 @@ impl Desktop {
         cwd: &Path,
         argv: &[String; 3],
     ) -> Result<Allocation> {
-        self.allocate_tracked(space, name, cwd, argv, || {})
+        self.allocate_tracked(space, name, cwd, argv, || Ok(()))
     }
 
     pub(super) fn allocate_tracked(
@@ -155,7 +197,7 @@ impl Desktop {
         name: &str,
         cwd: &Path,
         argv: &[String; 3],
-        creating: impl FnOnce(),
+        creating: impl FnOnce() -> Result<()>,
     ) -> Result<Allocation> {
         ensure!(
             Path::new(&argv[0]).is_absolute() && argv[1] == MODE && valid_reference(&argv[2]),
@@ -205,7 +247,7 @@ impl Desktop {
         self.check_gui()?;
         self.verify_generation(COMMAND_TIMEOUT)?;
         self.check_gui()?;
-        creating();
+        creating()?;
         let response = json_command(&self.app, &["do", command, &request])?;
         let result: Allocation =
             serde_json::from_value(response).context("unsupported Desktop create reply")?;
@@ -379,7 +421,10 @@ fn core_rpc(
             ObservationLoss::Identity
         );
     }
+    // Configure timeouts before sending. Core can reply and close as soon as
+    // it has the request; configuring the socket after that can fail on macOS.
     stream.set_write_timeout(Some(timeout))?;
+    stream.set_read_timeout(Some(timeout))?;
     writeln!(
         stream,
         "{}",
@@ -388,9 +433,7 @@ fn core_rpc(
     let mut bytes = Vec::new();
     let mut buffer = [0; 8192];
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        ensure!(!remaining.is_zero(), "Core reply timed out");
-        stream.set_read_timeout(Some(remaining))?;
+        ensure!(Instant::now() < deadline, "Core reply timed out");
         let size = stream.read(&mut buffer)?;
         ensure!(size > 0, "Core closed without a reply");
         let end = buffer[..size].iter().position(|&byte| byte == b'\n');
@@ -534,6 +577,7 @@ pub(super) mod tests {
         let path = cwd.join("core.sock");
         let listener = UnixListener::bind(&path).unwrap();
         let generation = cwd.join("generation");
+        let terminal = cwd.join("terminal.json");
         fs::write(&generation, "first").unwrap();
         thread::spawn(move || {
             for stream in listener.incoming() {
@@ -543,12 +587,18 @@ pub(super) mod tests {
                     break;
                 }
                 let request: Value = serde_json::from_str(&line).unwrap();
-                assert_eq!(
-                    request,
-                    json!({"jsonrpc":"2.0","id":1,"method":"server.status","params":{}})
-                );
-                let id = fs::read_to_string(&generation).unwrap();
-                let reply = json!({"jsonrpc":"2.0","id":1,"result":{"core":{"id":id},"pid":std::process::id()}});
+                let result = if request["method"] == "terminal.get" {
+                    assert_eq!(request["params"]["terminal"], "t1");
+                    serde_json::from_slice::<Value>(&fs::read(&terminal).unwrap()).unwrap()
+                } else {
+                    assert_eq!(
+                        request,
+                        json!({"jsonrpc":"2.0","id":1,"method":"server.status","params":{}})
+                    );
+                    let id = fs::read_to_string(&generation).unwrap();
+                    json!({"core":{"id":id},"pid":std::process::id()})
+                };
+                let reply = json!({"jsonrpc":"2.0","id":1,"result":result});
                 writeln!(stream, "{reply}").unwrap();
             }
         });
@@ -631,6 +681,28 @@ printf '%s\n' "$1" >> "$(dirname "$0")/commands"
     }
 
     #[test]
+    fn reattach_requires_the_original_core_and_terminal_generation() {
+        let fixture = tempfile::tempdir_in("/private/tmp").unwrap();
+        let cwd = fixture.path();
+        let socket = fake_core(cwd);
+        let terminal = cwd.join("terminal.json");
+        let snapshot = |created_ms| {
+            json!({"address":"t1", "pid":std::process::id(), "created_ms":created_ms,
+            "keep":false, "state":"live", "cwd":cwd, "argv":[], "status":{"app":"pi", "state":"done"}})
+        };
+        fs::write(&terminal, snapshot(10).to_string()).unwrap();
+        let desktop = Desktop::connect(PathBuf::new(), &socket, None).unwrap();
+        let current = desktop.observe_terminal("t1").unwrap();
+        let (_, same) = Desktop::reattach(desktop.pin(&current)).unwrap();
+        assert!(same.status.unwrap().is_pi_settled());
+        fs::write(&terminal, snapshot(11).to_string()).unwrap();
+        assert!(Desktop::reattach(desktop.pin(&current)).is_err());
+        fs::write(&terminal, snapshot(10).to_string()).unwrap();
+        fs::write(cwd.join("generation"), "not-original").unwrap();
+        assert!(Desktop::reattach(desktop.pin(&current)).is_err());
+    }
+
+    #[test]
     fn creates_one_local_first_tab_then_requires_its_exact_local_space() {
         let fixture = tempfile::tempdir_in("/private/tmp").unwrap();
         let cwd = fixture.path().canonicalize().unwrap();
@@ -696,10 +768,19 @@ esac
             assert!(!cwd.join("verb").exists());
         }
         fs::write(&listing, "[]").unwrap();
+        assert!(
+            desktop
+                .allocate_tracked("Fixture", "test:cancelled", &cwd, &argv, || anyhow::bail!(
+                    "cancelled before external launch"
+                ))
+                .is_err()
+        );
+        assert!(!cwd.join("verb").exists());
         fs::write(cwd.join("lose-reply"), "").unwrap();
         let attempted = Cell::new(0);
         let error = desktop.allocate_tracked("Fixture", "test:lost #3", &cwd, &argv, || {
-            attempted.set(attempted.get() + 1)
+            attempted.set(attempted.get() + 1);
+            Ok(())
         });
         assert!(error.is_err());
         assert_eq!(attempted.get(), 1);

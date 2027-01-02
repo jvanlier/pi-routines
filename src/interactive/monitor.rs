@@ -17,15 +17,17 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::{
     ObservationLoss,
     desktop::{Desktop, Terminal},
+    recovery::GuestIdentity,
     runner::{GuestScope, clean_absolute, now},
     wrapper::WrapperProcess,
 };
+use crate::scheduler::Liveness;
 use crate::store::{
     EventKind, Status, Store,
     outcomes::{Applied, Channel, Observation, Signal},
@@ -61,7 +63,7 @@ pub(super) struct HostTerminal {
 }
 
 impl HostTerminal {
-    fn live(&self) -> Result<Terminal> {
+    pub(super) fn live(&self) -> Result<Terminal> {
         self.wrapper.verify_original()?;
         let core = self.desktop.observe_terminal(&self.terminal.address)?;
         if core.pid != self.terminal.pid
@@ -75,6 +77,19 @@ impl HostTerminal {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct Cursor {
+    next_frame: u32,
+    next_signal: i64,
+    runtime: Option<Runtime>,
+    attached: bool,
+    outcome_bound: bool,
+    move_target: Option<PathBuf>,
+    handoff_seconds: Option<i64>,
+    saved_at: i64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 struct Runtime {
     session: String,
     cwd: PathBuf,
@@ -163,6 +178,97 @@ impl Monitor {
         })
     }
 
+    pub(super) fn recover(
+        id: i64,
+        store: &mut Store,
+        guest: &GuestScope,
+        original_repo: Option<(u64, u64)>,
+    ) -> Result<Self> {
+        let channel = store.reopen_outcomes(id, &guest.workspace)?;
+        let root = channel
+            .extension()
+            .parent()
+            .context("missing outcome loader directory")?
+            .join("observe");
+        let dir = channel.observer_directory()?;
+        store.note_recovery_gap(id, now())?;
+        let (next_signal, last_at, trust) = store
+            .outcome_cursor(id)?
+            .context("missing outcome cursor")?;
+        let cursor = store
+            .launch_state(id)?
+            .cursor
+            .map(|value| serde_json::from_str::<Cursor>(&value))
+            .transpose()?;
+        ensure!(
+            cursor.as_ref().map_or(1, |cursor| cursor.next_signal) == next_signal,
+            "observer stopped between cursor and outcome commits"
+        );
+        let mut monitor = Self {
+            id,
+            channel,
+            original_repo,
+            root,
+            dir,
+            next_frame: 1,
+            next_signal,
+            last_at,
+            startup_deadline: None,
+            runtime: None,
+            attached: false,
+            outcome_bound: false,
+            trust,
+            move_target: None,
+            handoff_deadline: None,
+            handoff_paused: None,
+        };
+        if let Some(cursor) = cursor {
+            monitor.next_frame = cursor.next_frame;
+            monitor.runtime = cursor.runtime;
+            monitor.attached = cursor.attached;
+            monitor.outcome_bound = cursor.outcome_bound;
+            monitor.move_target = cursor.move_target;
+            if let Some(seconds) = cursor.handoff_seconds {
+                let here = Instant::now();
+                let elapsed = if trust {
+                    0
+                } else {
+                    now().saturating_sub(cursor.saved_at).max(0)
+                };
+                monitor.handoff_deadline =
+                    Some(here + Duration::from_secs(seconds.saturating_sub(elapsed).max(0) as u64));
+                monitor.handoff_paused = trust.then_some(here);
+            }
+        }
+        Ok(monitor)
+    }
+
+    fn cursor(&self, next_signal: i64, next_frame: u32) -> Result<String> {
+        let observation_time = self.handoff_paused.unwrap_or_else(Instant::now);
+        let cursor = Cursor {
+            next_frame,
+            next_signal,
+            runtime: self.runtime.clone(),
+            attached: self.attached,
+            outcome_bound: self.outcome_bound,
+            move_target: self.move_target.clone(),
+            handoff_seconds: self.handoff_deadline.map(|deadline| {
+                deadline
+                    .saturating_duration_since(observation_time)
+                    .as_secs() as i64
+            }),
+            saved_at: now(),
+        };
+        Ok(serde_json::to_string(&cursor)?)
+    }
+
+    fn checkpoint(&self, store: &Store) -> Result<()> {
+        let cursor = self.cursor(self.next_signal, self.next_frame)?;
+        retry_db(self.budget(), || {
+            Ok(store.checkpoint_monitor(self.id, &cursor)?)
+        })
+    }
+
     pub(super) fn extension(&self) -> PathBuf {
         self.root.join("observe.ts")
     }
@@ -191,6 +297,9 @@ impl Monitor {
                 if stopped.load(Ordering::Acquire) {
                     return Ok(false);
                 }
+                if row.status == Status::Stopping {
+                    return self.stop(&mut store, &host, &guest, "interactive cancellation");
+                }
                 self.startup_deadline = retry_db(Budget::default(), || {
                     store.outcome_startup_deadline(self.id)
                 })?;
@@ -207,7 +316,11 @@ impl Monitor {
                         "Core terminal observation unavailable after retry; verify original terminal",
                         || host.live(),
                     )?;
+                    let before = self.trust;
                     self.poll_trust(&mut store, &core)?;
+                    if self.trust != before {
+                        self.checkpoint(&store)?;
+                    }
                     let cadence = if row.status == Status::Waiting && self.move_target.is_none() {
                         WAITING_CORE_POLL
                     } else {
@@ -220,6 +333,7 @@ impl Monitor {
                 }
                 if let Some(frame) = frame {
                     self.observe(&mut store, &guest, &cwd, frame)?;
+                    self.checkpoint(&store)?;
                 } else {
                     thread::sleep(
                         if row.status == Status::Waiting && self.move_target.is_none() {
@@ -231,13 +345,151 @@ impl Monitor {
                 }
             }
         })();
+        let result = if result.is_err()
+            && store
+                .execution(self.id)
+                .ok()
+                .flatten()
+                .is_some_and(|row| row.status == Status::Stopping)
+        {
+            self.stop(&mut store, &host, &guest, "interactive cancellation")
+        } else if result.as_ref().err().is_some_and(|error| {
+            matches!(
+                error.downcast_ref::<ObservationLoss>(),
+                Some(
+                    ObservationLoss::StartupTimeout
+                        | ObservationLoss::AttachmentTimeout
+                        | ObservationLoss::HandoffTimeout
+                )
+            )
+        }) {
+            let reason = result.as_ref().unwrap_err().to_string();
+            self.stop(&mut store, &host, &guest, &reason)
+        } else if result.is_err()
+            && GuestIdentity::load(&store, self.id)
+                .is_ok_and(|identity| identity.liveness(&guest) == Liveness::Absent)
+        {
+            store
+                .finish_stopped(
+                    self.id,
+                    now(),
+                    "interactive interrupted: original guest verified absent",
+                )
+                .map(|()| true)
+                .map_err(Into::into)
+        } else {
+            result
+        };
         self.finish(&mut store, result, &stopped);
+    }
+
+    fn stop(
+        &mut self,
+        store: &mut Store,
+        host: &HostTerminal,
+        guest: &GuestScope,
+        reason: &str,
+    ) -> Result<bool> {
+        let confirmed = self
+            .interrupt(store, host, guest, Duration::from_secs(8))
+            .unwrap_or_else(|_| {
+                GuestIdentity::load(store, self.id)
+                    .is_ok_and(|identity| identity.liveness(guest) == Liveness::Absent)
+            });
+        let detail = match (reason, confirmed) {
+            ("interactive cancellation", true) => "interactive cancellation: stop verified",
+            ("interactive cancellation", false) => "interactive cancellation: stop unconfirmed",
+            // Preserve the exact timeout reason consumed by the notifier.
+            _ => reason,
+        };
+        if confirmed {
+            store.finish_stopped(self.id, now(), detail)?;
+        } else {
+            store.record_monitor_fault(self.id, now(), detail)?;
+        }
+        Ok(true)
+    }
+
+    fn interrupt(
+        &mut self,
+        store: &Store,
+        host: &HostTerminal,
+        guest: &GuestScope,
+        timeout: Duration,
+    ) -> Result<bool> {
+        let identity = GuestIdentity::load(store, self.id);
+        if identity
+            .as_ref()
+            .is_ok_and(|identity| identity.liveness(guest) == Liveness::Absent)
+        {
+            return Ok(true);
+        }
+        host.live()?;
+        // Publish only to the original assignment's observer. Even before a
+        // guest PID is known a delayed startup must not take its initial input.
+        self.mark("interrupt")?;
+        let identity = identity?;
+        let Some(runtime) = &self.runtime else {
+            return Ok(false);
+        };
+        if self.move_target.is_some() || !self.outcome_bound {
+            return Ok(false);
+        }
+        ensure!(
+            runtime.pid == identity.pid && runtime.process == identity.key,
+            "interrupt target changed"
+        );
+        ensure!(
+            identity.liveness(guest) == Liveness::Live,
+            "interrupt guest not proven live"
+        );
+        let until = Instant::now() + timeout;
+        let mut acknowledgement = false;
+        while Instant::now() < until {
+            if let Some(frame) = self.next_frame()? {
+                ensure!(
+                    frame.sequence == self.next_frame
+                        && frame.execution == self.id
+                        && frame.pid == runtime.pid
+                        && frame.cwd == runtime.cwd
+                        && frame.file == runtime.file
+                        && frame.session == runtime.session,
+                    "interrupt evidence no longer matches runtime"
+                );
+                self.next_frame += 1;
+                match frame.kind.as_str() {
+                    "interrupted" => acknowledgement = true,
+                    "turn-start" | "resume" | "human-input" | "question" => acknowledgement = false,
+                    "attach" | "move-requested" | "missed-attachment" => break,
+                    _ => (),
+                }
+                continue;
+            }
+            // An observer file alone cannot clear exclusion. The original Core
+            // must also independently report a settled Pi on the exact tab.
+            if acknowledgement {
+                let settled = host
+                    .live()?
+                    .status
+                    .as_ref()
+                    .is_some_and(|status| status.is_pi_settled());
+                if settled
+                    && identity.liveness(guest) != Liveness::Unknown
+                    && self.next_frame()?.is_none()
+                {
+                    return Ok(true);
+                }
+            }
+            thread::sleep(Duration::from_millis(80));
+        }
+        Ok(identity.liveness(guest) == Liveness::Absent)
     }
 
     fn finish(&self, store: &mut Store, result: Result<bool>, stopped: &AtomicBool) {
         match result {
             Ok(true) => {
                 let _ = self.mark("finished");
+                let _ = self.channel.disarm();
             }
             Ok(false) => {}
             Err(error) => {
@@ -309,14 +561,14 @@ impl Monitor {
             && status.app.as_deref() == Some("pi")
             && matches!(status.state.as_str(), "working" | "idle" | "done")
         {
-            self.end_trust(store)?;
+            self.end_trust(store, false)?;
         }
         Ok(())
     }
 
-    fn end_trust(&mut self, store: &mut Store) -> Result<()> {
+    fn end_trust(&mut self, store: &mut Store, revisit_frame: bool) -> Result<()> {
         if self.trust {
-            self.signal(store, Signal::TrustResume)?;
+            self.signal_with_cursor(store, Signal::TrustResume, revisit_frame)?;
             self.trust = false;
             self.startup_deadline = retry_db(Budget::default(), || {
                 store.outcome_startup_deadline(self.id)
@@ -360,10 +612,10 @@ impl Monitor {
         match frame.kind.as_str() {
             "turn-start" => {
                 if !self.attached {
-                    self.signal(store, Signal::Attached)?;
                     self.attached = true;
                     self.outcome_bound = true;
                     self.handoff_deadline = None;
+                    self.signal_with_cursor(store, Signal::Attached, true)?;
                 }
                 self.signal(
                     store,
@@ -515,11 +767,15 @@ impl Monitor {
             );
         }
         let loader = guest.guest_loader(&self.extension())?;
-        let process = retry_observation(
+        let identity = retry_observation(
             self.budget(),
             "guest process observation unavailable at attachment; verify scoped Lima transport",
-            || guest.guest_process(frame.pid, &frame.cwd, &loader),
+            || GuestIdentity::bind(guest, frame.pid, &frame.cwd, &loader),
         )?;
+        retry_db(self.budget(), || {
+            Ok(store.pin_guest(self.id, &serde_json::to_string(&identity)?)?)
+        })?;
+        let process = identity.key;
         if self
             .runtime
             .as_ref()
@@ -527,7 +783,7 @@ impl Monitor {
         {
             return Err(ObservationLoss::Identity.into());
         }
-        self.end_trust(store)?;
+        self.end_trust(store, true)?;
         let moved = self.runtime.is_some();
         if moved {
             self.signal(store, Signal::Handoff)?;
@@ -570,12 +826,25 @@ impl Monitor {
         });
         self.move_target = None;
         self.attached = false;
-        let marker = if moved { "replacement" } else { "attached" };
-        self.mark(&format!("{marker}-{}", frame.sequence))?;
+        if moved {
+            self.channel
+                .acknowledge_replacement(&self.dir, frame.sequence)?;
+        } else {
+            self.mark(&format!("attached-{}", frame.sequence))?;
+        }
         Ok(())
     }
 
     fn signal(&mut self, store: &mut Store, signal: Signal) -> Result<()> {
+        self.signal_with_cursor(store, signal, false)
+    }
+
+    fn signal_with_cursor(
+        &mut self,
+        store: &mut Store,
+        signal: Signal,
+        revisit_frame: bool,
+    ) -> Result<()> {
         let at = now().max(self.last_at);
         // Initial runtime observation can precede #8's own attachment. A
         // replacement, by contrast, retains the verified session in SQLite.
@@ -584,8 +853,18 @@ impl Monitor {
             .as_ref()
             .filter(|_| self.outcome_bound || matches!(signal, Signal::Attached))
             .map(|runtime| runtime.session.as_str());
+        let cursor = if matches!(signal, Signal::Handoff) {
+            // Handoff also replaces the channel and publishes a new binding.
+            // An interruption inside that protocol fails closed on restart.
+            None
+        } else {
+            Some(self.cursor(
+                self.next_signal + 1,
+                self.next_frame - u32::from(revisit_frame),
+            )?)
+        };
         let applied = retry_db(self.budget(), || {
-            store.record_outcome(
+            store.record_interactive_outcome(
                 self.id,
                 &self.channel,
                 Observation {
@@ -594,6 +873,7 @@ impl Monitor {
                     session,
                     signal,
                 },
+                cursor.as_deref(),
             )
         })?;
         ensure!(
@@ -655,49 +935,73 @@ impl Monitor {
     }
 
     fn open_leaf(&self, leaf: &str) -> Result<Option<File>> {
-        let name = std::ffi::CString::new(leaf)?;
-        // SAFETY: name is a NUL-terminated leaf name and dir is a pinned fd.
-        let fd = unsafe {
-            libc::openat(
-                self.dir.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::NotFound {
-                return Ok(None);
-            }
-            if error.raw_os_error() == Some(libc::ELOOP) {
-                return Err(
-                    ObservationLoss::Evidence("observer evidence path is a symlink").into(),
-                );
-            }
-            return Err(error.into());
-        }
-        // SAFETY: successful openat returns a new, owned fd.
-        Ok(Some(unsafe { File::from_raw_fd(fd) }))
+        open_leaf(&self.dir, leaf)
     }
 
     fn mark(&self, leaf: &str) -> Result<()> {
-        let name = std::ffi::CString::new(leaf)?;
-        // SAFETY: names are NUL-terminated fixed leaves and dir is a pinned fd.
-        let fd = unsafe {
-            libc::openat(
-                self.dir.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
-                0o600,
-            )
-        };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        // SAFETY: successful openat returns a new, owned fd.
-        unsafe { File::from_raw_fd(fd) }.sync_all()?;
-        Ok(())
+        mark(&self.dir, leaf)
     }
+}
+
+pub(super) fn repair_finished(channel: &Channel) -> Result<()> {
+    match channel.observer_directory() {
+        Ok(dir) => mark(&dir, "finished"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()), // Headless.
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn open_leaf(dir: &File, leaf: &str) -> Result<Option<File>> {
+    let name = std::ffi::CString::new(leaf)?;
+    // SAFETY: name is a NUL-terminated leaf name and dir is a pinned fd.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        if error.raw_os_error() == Some(libc::ELOOP) {
+            return Err(ObservationLoss::Evidence("observer evidence path is a symlink").into());
+        }
+        return Err(error.into());
+    }
+    // SAFETY: successful openat returns a new, owned fd.
+    Ok(Some(unsafe { File::from_raw_fd(fd) }))
+}
+
+fn mark(dir: &File, leaf: &str) -> Result<()> {
+    let name = std::ffi::CString::new(leaf)?;
+    // SAFETY: names are NUL-terminated fixed leaves and dir is a pinned fd.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::AlreadyExists
+            && open_leaf(dir, leaf)?.is_some_and(|file| {
+                file.metadata()
+                    .is_ok_and(|metadata| metadata.is_file() && metadata.len() == 0)
+            })
+        {
+            return Ok(());
+        }
+        return Err(error.into());
+    }
+    // SAFETY: successful openat returns a new, owned fd.
+    unsafe { File::from_raw_fd(fd) }.sync_all()?;
+    dir.sync_all()?;
+    Ok(())
 }
 
 fn requires_fresh_proof(kind: &str, moving: bool) -> bool {
@@ -857,6 +1161,11 @@ mod tests {
         for (case, expected) in [
             ("stop", None),
             ("db-stop", None),
+            ("restart-trust", None),
+            ("restart-finalized", None),
+            ("interrupt-settled", None),
+            ("interrupt-working", None),
+            ("interrupt-stale", None),
             ("malformed", Some("malformed scoped lifecycle frame")),
             (
                 "foreign",
@@ -891,13 +1200,20 @@ mod tests {
                     1,
                 )
                 .unwrap();
-            let trigger = Trigger::Manual { reference_at: 20 };
-            let Claim::Claimed(id) = store.claim(routine(), 1, trigger, 20).unwrap() else {
+            let claimed = if case == "restart-trust" { now() } else { 20 };
+            let trigger = Trigger::Manual {
+                reference_at: claimed,
+            };
+            let Claim::Claimed(id) = store.claim(routine(), 1, trigger, claimed).unwrap() else {
                 panic!("expected launch claim");
             };
-            assert!(store.authorize_launch(id, "synthetic-digest", 20).unwrap());
+            assert!(
+                store
+                    .authorize_launch(id, "synthetic-digest", claimed)
+                    .unwrap()
+            );
             let channel = store.arm_outcomes(id, &workspace).unwrap();
-            let guest = GuestScope {
+            let mut guest = GuestScope {
                 workspace: workspace.clone(),
                 mount_covers: vec![workspace.clone()],
                 session_root: root.join("sessions"),
@@ -912,6 +1228,126 @@ mod tests {
                 instance: "unused".into(),
             };
             let mut monitor = Monitor::prepare(id, channel, None, &guest).unwrap();
+            if case.starts_with("interrupt-") {
+                use super::super::{
+                    desktop::tests::fake_core, recovery::Scope, runner::directory_identity,
+                    wrapper::process_started,
+                };
+                use std::os::unix::fs::PermissionsExt;
+                guest.lima_home = root.clone();
+                guest.limactl = root.join("synthetic-lima");
+                fs::write(&guest.limactl, "#!/bin/sh\nprintf 'running\\n'\n").unwrap();
+                fs::set_permissions(&guest.limactl, fs::Permissions::from_mode(0o700)).unwrap();
+                let instance = root.join(&guest.instance);
+                fs::create_dir(&instance).unwrap();
+                let scoped = Scope {
+                    guest,
+                    cwd: workspace.clone(),
+                    original_repo: None,
+                };
+                store
+                    .reserve_dispatch(id, &serde_json::to_string(&scoped).unwrap())
+                    .unwrap();
+                let key = "00000000-0000-0000-0000-000000000001:1234";
+                store.pin_guest(id, &json!({"pid":42,"key":key,"instance_dir":directory_identity(&instance).unwrap()}).to_string()).unwrap();
+                let socket = fake_core(&root);
+                let pid = std::process::id() as i32;
+                let pi_state = if case == "interrupt-working" {
+                    "working"
+                } else {
+                    "done"
+                };
+                fs::write(root.join("terminal.json"), json!({"address":"t1", "pid":pid, "created_ms":10,
+                    "keep":false, "state":"live", "cwd":workspace, "argv":[], "status":{"app":"pi", "state":pi_state}}).to_string()).unwrap();
+                let desktop = Desktop::connect(PathBuf::new(), &socket, None).unwrap();
+                let terminal = desktop.observe_terminal("t1").unwrap();
+                let host = HostTerminal {
+                    desktop,
+                    terminal,
+                    wrapper: WrapperProcess {
+                        pid,
+                        started: process_started(pid).unwrap(),
+                    },
+                };
+                monitor.runtime = Some(Runtime {
+                    session: "synthetic".into(),
+                    cwd: "/guest/workspace".into(),
+                    file: "/guest/sessions/test.jsonl".into(),
+                    pid: 42,
+                    process: key.into(),
+                });
+                monitor.outcome_bound = true;
+                store.cancel(id, now(), true).unwrap();
+                fs::write(monitor.root.join("1.json"), json!({"execution":id, "sequence":1, "kind":"interrupted",
+                    "session":"synthetic", "cwd":"/guest/workspace", "file":"/guest/sessions/test.jsonl",
+                    "pid":if case == "interrupt-stale" { 43 } else { 42 }}).to_string()).unwrap();
+                if case == "interrupt-working" {
+                    assert!(
+                        !monitor
+                            .interrupt(&store, &host, &scoped.guest, Duration::from_millis(150))
+                            .unwrap()
+                    );
+                    assert_eq!(
+                        store.execution(id).unwrap().unwrap().status,
+                        Status::Stopping
+                    );
+                } else {
+                    monitor
+                        .stop(&mut store, &host, &scoped.guest, "interactive cancellation")
+                        .unwrap();
+                    let row = store.execution(id).unwrap().unwrap();
+                    if case == "interrupt-settled" {
+                        assert_eq!(row.status, Status::Cancelled);
+                    } else {
+                        assert_eq!(row.status, Status::Failed);
+                        assert!(row.unresolved);
+                    }
+                }
+                assert!(monitor.root.join("interrupt").exists());
+                continue;
+            }
+            if case == "restart-finalized" {
+                let scope = super::super::recovery::Scope {
+                    guest,
+                    cwd: workspace.clone(),
+                    original_repo: None,
+                };
+                store
+                    .reserve_dispatch(id, &serde_json::to_string(&scope).unwrap())
+                    .unwrap();
+                // Simulate process loss immediately after a terminal DB commit,
+                // before either finalization marker reached the mounted channel.
+                store
+                    .finish_stopped(id, now(), "synthetic verified terminal failure")
+                    .unwrap();
+                let events = store.events(id).unwrap();
+                assert!(!monitor.root.join("finished").exists());
+                drop(store);
+                let mut store = Store::open(&database).unwrap();
+                super::super::recovery::repair_finalized(&mut store).unwrap();
+                assert!(monitor.root.join("finished").exists());
+                assert!(store.unfinished_disarms().unwrap().is_empty());
+                assert_eq!(store.events(id).unwrap(), events);
+                continue;
+            }
+            if case == "restart-trust" {
+                // Crash immediately after the outcome commit, before the next
+                // ordinary observer checkpoint. The trust budget stays suspended.
+                monitor.signal(&mut store, Signal::TrustWait).unwrap();
+                assert_eq!(store.outcome_startup_deadline(id).unwrap(), None);
+                drop(monitor);
+                drop(store);
+                let mut store = Store::open(&database).unwrap();
+                let mut monitor = Monitor::recover(id, &mut store, &guest, None).unwrap();
+                assert!(monitor.trust);
+                monitor.end_trust(&mut store, false).unwrap();
+                assert!(store.outcome_startup_deadline(id).unwrap().unwrap() >= claimed + 600);
+                assert_eq!(
+                    store.execution(id).unwrap().unwrap().status,
+                    Status::Starting
+                );
+                continue;
+            }
             let outcome = match case {
                 "stop" => Ok(false),
                 "db-stop" => Err(ObservationLoss::Internal.into()),
