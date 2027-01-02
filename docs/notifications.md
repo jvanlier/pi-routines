@@ -16,4 +16,12 @@ Example: **home:journal needs input · #142** — Choose the highlights to keep.
 
 Use the CLI for navigation. Click actions are not required. Avoid prompts, transcripts, raw errors or sensitive summaries on the lock screen. Persist notification attempts by execution, event type and wait episode. Suppress stale reminders after resume or completion. Report delivery errors separately without changing the outcome or retrying agent work.
 
+## Offline policy and delivery interface
+
+`notifications::decide` takes a validated `source:stem` ID, a scheduler execution ID, a classified event and the caller's UTC Unix time in seconds. An alert exposes bounded display text and the `(execution, store::Notice)` attempt key. Overlap uses the blocking execution for both the key and the display reference. The display text uses only the validated ID, numeric execution reference and fixed reasons; neither event detail nor prompts become notification text.
+
+For #9, pass the failed transition from the same execution's durable history to `Failure::from_finalized`. A finalized non-start needs no terminal or session reference. For other adapters, pass typed interruption, timeout and uncertain-stop reasons only after the lifecycle owner classifies the outcome. A genuine wait is keyed by its durable wait-entry identity (for example, its event sequence), not by the polling time. On timer or wake, read the current wait and its entry time again; do not capture an episode in a timer and assume it is still active. Serialize that check and the attempt claim with wait-state changes so a resume, completion or handoff cannot race in an obsolete reminder.
+
+`Alert::attempt` calls the claim callback before the sink. Future integration can wire the existing `Store::begin_notice` and `Store::finish_notice` methods without a new migration: only a newly inserted attempt may be sent, and a denied delivery or an attempt left pending across a crash must not be sent again. Report claim or delivery errors separately; neither changes the execution outcome or schedules a retry. The native sink must pass the text as data to a fixed script or native API. Offline tests exercise a fake sink and the existing ledger in temporary state; daemon wiring, Notification Center sender identity and authorized delivery under launchd remain unverified.
+
 Focus modes, notification settings and sleep can prevent timely display. A successful system call is not proof the user saw it. `status`, `history` and `logs` remain authoritative. No remote or powered-off alerting.
