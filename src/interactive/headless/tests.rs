@@ -179,6 +179,9 @@ impl Fixture {
 fn full_adapter_requires_a_scoped_report_clean_exit_and_verified_guest_stop() {
     for (scenario, instance, detail, unresolved, delivered) in [
         ("success", "synthetic", "clean exit", false, true),
+        ("success", "synthetic-delayed", "clean exit", false, true),
+        ("retry", "synthetic", "clean exit", false, true),
+        ("large", "synthetic", "clean exit", false, true),
         (
             "success",
             "synthetic-live",

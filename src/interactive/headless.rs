@@ -133,7 +133,7 @@ struct Job {
 impl Job {
     fn run(self, config: &Config, scope: &Scope, mut store: Store, stopped: &AtomicBool) {
         let Ok(Some(row)) = store.execution(self.id) else {
-            eprintln!("Headless assignment {}: could not read claim", self.id);
+            reject_unarmed(&mut store, self.id, Fault::Storage);
             return;
         };
         let Some(intent) = row.intent_at else { return };
@@ -189,13 +189,10 @@ impl Job {
             }
             // Corroborate exit independently. Never infer absence from the host
             // process, a transport error, or an unreachable Lima instance.
-            let cleaned = run
-                .identity
-                .as_ref()
-                .is_some_and(|(pid, key)| matches!(guest.guest_stopped(*pid, key), Ok(true)));
+            let cleaned = run.confirm_stop();
             run.save_session(&collector, &mut store);
             let outcome = outcome.and_then(|status| {
-                collector.check(now(), stopped)?;
+                collector.check_deadline(now())?;
                 if !cleaned {
                     return Err(Fault::Cleanup);
                 }
@@ -222,14 +219,8 @@ impl Job {
         if let Err(fault) = result {
             if channel.is_some() {
                 finish_failure(&mut store, self.id, now(), fault, attempted);
-            } else if store
-                .reject_unarmed(self.id, now(), fault.detail())
-                .is_err()
-            {
-                eprintln!(
-                    "Headless assignment {}: could not persist pre-arm rejection",
-                    self.id
-                );
+            } else {
+                reject_unarmed(&mut store, self.id, fault);
             }
         }
         if let Some(channel) = channel {
@@ -340,6 +331,12 @@ fn finish_failure(store: &mut Store, id: i64, at: i64, fault: Fault, uncertain: 
     }
 }
 
+fn reject_unarmed(store: &mut Store, id: i64, fault: Fault) {
+    if store.reject_unarmed(id, now(), fault.detail()).is_err() {
+        eprintln!("Headless assignment {id}: could not persist pre-arm rejection");
+    }
+}
+
 fn check_startup(deadline: i64, at: i64, stopped: &AtomicBool) -> Result<(), Fault> {
     if stopped.load(Ordering::Acquire) {
         Err(Fault::Stopped)
@@ -401,17 +398,18 @@ impl<'a> Collector<'a> {
     }
 
     fn check(&self, at: i64, stopped: &AtomicBool) -> Result<(), Fault> {
+        if stopped.load(Ordering::Acquire) {
+            return Err(Fault::Stopped);
+        }
+        self.check_deadline(at)
+    }
+
+    fn check_deadline(&self, at: i64) -> Result<(), Fault> {
         let at = self.timestamp(at);
-        if let Some(deadline) = self.runtime {
-            if stopped.load(Ordering::Acquire) {
-                Err(Fault::Stopped)
-            } else if at >= deadline {
-                Err(Fault::Runtime)
-            } else {
-                Ok(())
-            }
-        } else {
-            check_startup(self.startup, at, stopped)
+        match self.runtime {
+            Some(deadline) if at >= deadline => Err(Fault::Runtime),
+            None if at >= self.startup => Err(Fault::Startup),
+            _ => Ok(()),
         }
     }
 
@@ -474,11 +472,17 @@ impl<'a> Collector<'a> {
             }
             "turn_end" if self.phase == Phase::Working => {
                 let message = &frame["message"];
-                let clean = message["role"] == "assistant"
-                    && matches!(message["stopReason"].as_str(), Some("stop" | "toolUse"));
-                if !clean {
-                    return Err(Fault::Abort);
+                if message["role"] != "assistant" {
+                    return Err(Fault::Protocol);
                 }
+                let clean = match message["stopReason"].as_str() {
+                    Some("stop" | "toolUse") => true,
+                    // Pi may retry within the original request. The shared
+                    // receiver only lets a clean retry recover a pre-report error.
+                    Some("error" | "length") => false,
+                    Some("aborted") => return Err(Fault::Abort),
+                    _ => return Err(Fault::Protocol),
+                };
                 Signal::End {
                     turn: self.turn,
                     clean,
@@ -500,7 +504,6 @@ impl<'a> Collector<'a> {
             "agent_settled" if self.phase == Phase::Working => Signal::Settled {
                 clean: !frame["aborted"].as_bool().ok_or(Fault::Protocol)?,
             },
-            "agent_end" if frame["willRetry"] == true => return Err(Fault::Abort),
             "agent_start" | "agent_end" | "turn_start" | "turn_end" | "agent_settled"
                 if self.phase != Phase::Working =>
             {
@@ -556,6 +559,7 @@ fn drive(
             Input::Idle if collector.phase != Phase::Exit && process.output_closed() => {
                 return Err(Fault::Exit);
             }
+            Input::Progress => (),
             Input::Idle => thread::sleep(POLL),
             Input::Eof => {
                 if let Some(status) = process.status()? {
@@ -598,6 +602,22 @@ fn drive(
 }
 
 impl GuestRun<'_> {
+    fn confirm_stop(&self) -> bool {
+        let Some((pid, key)) = &self.identity else {
+            return false;
+        };
+        // Bounded retries give the in-guest RPC shutdown time to settle.
+        for probe in 0..3 {
+            if probe > 0 {
+                thread::sleep(Duration::from_millis(250));
+            }
+            if matches!(self.scope.guest_stopped(*pid, key), Ok(true)) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn attach(
         &mut self,
         collector: &mut Collector<'_>,

@@ -6,12 +6,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{Value, json};
 
 use super::Fault;
 
 pub(super) const POLL: Duration = Duration::from_millis(25);
-const MAX_FRAME: usize = 1024 * 1024;
+// Pi includes the conversation in agent_end. Bound memory, but leave room
+// for long runs and large tool results near the final settle.
+const MAX_FRAME: usize = 32 * 1024 * 1024;
 
 pub(super) struct Process {
     child: Child,
@@ -22,6 +25,7 @@ pub(super) struct Process {
 
 pub(super) enum Input {
     Frame(Value),
+    Progress,
     Idle,
     Eof,
 }
@@ -87,6 +91,11 @@ impl Process {
         if let Some(fault) = diagnostic(&self.stderr.frame) {
             return Err(fault);
         }
+        let previous = if self.stdout.complete {
+            0
+        } else {
+            self.stdout.frame.len()
+        };
         let complete = self.stdout.read()?.is_some();
         if let Some(fault) = diagnostic(&self.stdout.frame) {
             return Err(fault);
@@ -95,12 +104,12 @@ impl Process {
             if !self.stdout.complete {
                 return Err(Fault::Protocol);
             }
-            return serde_json::from_slice(&self.stdout.frame)
-                .map(Input::Frame)
-                .map_err(|_| Fault::Protocol);
+            return parse_frame(&self.stdout.frame).map(Input::Frame);
         }
         if self.stdout.eof && self.stderr.eof {
             Ok(Input::Eof)
+        } else if self.stdout.frame.len() > previous {
+            Ok(Input::Progress)
         } else {
             Ok(Input::Idle)
         }
@@ -120,24 +129,58 @@ impl Process {
 
     pub(super) fn cleanup(&mut self) {
         self.close_input();
+        // Give RPC EOF a chance to shut Pi down before escalating locally.
+        if self.wait_for_exit(Duration::from_millis(500)) {
+            return;
+        }
         // PiVM forwards TERM to its SSH child. Neither TERM nor waiting on the
         // host launcher is proof about the guest process.
         if matches!(self.status(), Ok(None)) {
             // SAFETY: this is our unreaped child; its PID cannot be reused.
             unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
-            let until = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < until {
-                if !matches!(self.status(), Ok(None)) {
-                    return;
-                }
-                thread::sleep(POLL);
-            }
-            let _ = self.child.kill();
-            let until = Instant::now() + Duration::from_secs(1);
-            while Instant::now() < until && matches!(self.status(), Ok(None)) {
-                thread::sleep(POLL);
+            if !self.wait_for_exit(Duration::from_secs(2)) {
+                let _ = self.child.kill();
+                self.wait_for_exit(Duration::from_secs(1));
             }
         }
+    }
+
+    fn wait_for_exit(&mut self, timeout: Duration) -> bool {
+        let until = Instant::now() + timeout;
+        loop {
+            match self.status() {
+                Ok(Some(_)) => return true,
+                Ok(None) if Instant::now() < until => thread::sleep(POLL),
+                _ => return false,
+            }
+        }
+    }
+}
+
+fn parse_frame(line: &[u8]) -> Result<Value, Fault> {
+    #[derive(Deserialize)]
+    struct Envelope<'a> {
+        #[serde(rename = "type")]
+        kind: &'a str,
+        #[serde(rename = "toolName")]
+        tool_name: Option<String>,
+    }
+    let envelope: Envelope<'_> = serde_json::from_slice(line).map_err(|_| Fault::Protocol)?;
+    let scoped_tool = envelope.kind == "tool_execution_end"
+        && matches!(
+            envelope.tool_name.as_deref(),
+            Some("routine_result" | "move_to_worktree")
+        );
+    if scoped_tool
+        || matches!(
+            envelope.kind,
+            "response" | "turn_end" | "agent_settled" | "extension_ui_request"
+        )
+    {
+        serde_json::from_slice(line).map_err(|_| Fault::Protocol)
+    } else {
+        // Validate JSON framing without materializing unused transcripts or tool payloads.
+        Ok(json!({"type": envelope.kind}))
     }
 }
 
@@ -206,13 +249,13 @@ impl<R: Read> Lines<R> {
 }
 
 fn diagnostic(line: &[u8]) -> Option<Fault> {
-    let text = std::str::from_utf8(line).ok()?.trim();
+    let prefix = line[..line.len().min(128)].trim_ascii_start();
     // Never persist this text; only known attention/TTY markers cross into history.
-    if text.starts_with("Trust project folder?") {
+    if prefix.starts_with(b"Trust project folder?") {
         Some(Fault::Trust)
-    } else if text.starts_with("Pseudo-terminal will not be allocated")
-        || text.starts_with("Error: a TTY is required")
-        || text.starts_with("Error: This command requires a TTY")
+    } else if prefix.starts_with(b"Pseudo-terminal will not be allocated")
+        || prefix.starts_with(b"Error: a TTY is required")
+        || prefix.starts_with(b"Error: This command requires a TTY")
     {
         Some(Fault::Tty)
     } else {

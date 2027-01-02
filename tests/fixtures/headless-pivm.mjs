@@ -10,6 +10,15 @@ if (basename(process.argv[1]) === 'limactl') {
   if (!args.includes('--start=false') || !args.includes('--tty=false')) process.exit(2);
   if (args.at(-1) === '1234') {
     if (args.includes('synthetic-unknown')) process.exit(1);
+    if (args.includes('synthetic-delayed')) {
+      try {
+        writeFileSync(join(process.env.LIMA_HOME, 'first-probe'), '', { flag: 'wx' });
+        console.log('running');
+        process.exit(0);
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+      }
+    }
     console.log(args.includes('synthetic-live') ? 'running' : 'stopped');
   } else {
     console.log('00000000-0000-0000-0000-000000000001:1234');
@@ -56,13 +65,23 @@ if (scenario === 'trust' || scenario === 'tty') {
         console.log('synthetic-private, not JSON');
         continue;
       }
+      let turn = 1;
+      if (scenario === 'retry') {
+        record('turn-1', { turn, result: 'no_result' });
+        emit({ type: 'turn_end', message: { role: 'assistant', stopReason: 'error' } });
+        emit({ type: 'agent_end', willRetry: true });
+        emit({ type: 'agent_start' });
+        emit({ type: 'turn_start' });
+        turn++;
+      }
       const result = scenario === 'missing' ? 'no_result' : scenario === 'invalid' ? 'invalid' : scenario === 'attention' ? 'needs_attention' : scenario === 'reported-failure' ? 'failure' : 'success';
       if (result !== 'no_result' && result !== 'invalid') {
-        record('report-1', { turn: 1, result });
+        record(`report-${turn}`, { turn, result });
         emit({ type: 'tool_execution_end', toolName: 'routine_result', isError: false });
       }
-      record('turn-1', { turn: 1, result });
+      record(`turn-${turn}`, { turn, result });
       emit({ type: 'turn_end', message: { role: 'assistant', stopReason: scenario === 'abort' ? 'aborted' : 'stop' } });
+      if (scenario === 'large') emit({ type: 'agent_end', messages: ['synthetic-private'.repeat(150_000)] });
       emit({ type: 'agent_settled', aborted: scenario === 'settle-abort' });
       if (scenario === 'extra-turn') emit({ type: 'turn_start' });
       if (scenario === 'rebind') writeFileSync(join(root, 'headless-fault'), '');
