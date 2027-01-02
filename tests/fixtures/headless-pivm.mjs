@@ -21,7 +21,9 @@ if (basename(process.argv[1]) === 'limactl') {
     }
     console.log(args.includes('synthetic-live') ? 'running' : 'stopped');
   } else {
-    console.log('00000000-0000-0000-0000-000000000001:1234');
+    // Like /proc/<pid>/cwd, the fixture's cwd is the mount root without a trailing slash.
+    const [cwd, , , workspace] = args.slice(-5);
+    console.log(cwd === workspace ? '00000000-0000-0000-0000-000000000001:1234' : 'mismatch');
   }
   process.exit(0);
 }

@@ -785,6 +785,10 @@ fn scoped_path(path: &Path, from: &Path, to: &Path) -> Result<PathBuf> {
     let relative = path.strip_prefix(from).context(ObservationLoss::Evidence(
         "path outside verified guest mount scope",
     ))?;
+    // Joining an empty path appends a slash that /proc/<pid>/cwd does not report.
+    if relative.as_os_str().is_empty() {
+        return Ok(to.to_path_buf());
+    }
     Ok(to.join(relative))
 }
 
