@@ -20,8 +20,8 @@ pub mod runner;
 #[cfg(target_os = "macos")]
 pub mod wrapper;
 
-#[cfg(target_os = "macos")]
-const DESKTOP_NOT_RUNNING: &str = "Herdr Desktop is not running; open it before a future run";
+pub(crate) const DESKTOP_NOT_RUNNING: &str =
+    "Herdr Desktop is not running; open it before a future run";
 
 #[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug)]

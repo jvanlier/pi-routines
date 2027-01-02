@@ -5,6 +5,7 @@ pub mod interactive;
 pub mod headless {
     pub use crate::interactive::headless::{Config, HeadlessLauncher, ModeLauncher};
 }
+pub mod notifications;
 pub mod render;
 pub mod scheduler;
 pub mod source;

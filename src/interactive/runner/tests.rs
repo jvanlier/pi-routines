@@ -446,6 +446,22 @@ esac
             assert_eq!(events.len(), 1);
             assert_eq!(events[0].kind, "failed");
             assert_eq!(events[0].detail, DESKTOP_NOT_RUNNING);
+            let mut messages = Vec::new();
+            crate::notifications::dispatch_pending(
+                &mut store,
+                now(),
+                || true,
+                |text| {
+                    messages.push(text.to_owned());
+                    Ok::<_, ()>(())
+                },
+            )
+            .unwrap();
+            assert_eq!(messages.len(), 3);
+            assert_eq!(
+                messages[0],
+                format!("fixture:closed · #{} — {DESKTOP_NOT_RUNNING}", closed.id)
+            );
             assert_eq!(
                 store
                     .claim(

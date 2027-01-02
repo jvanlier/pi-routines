@@ -159,8 +159,9 @@ pub fn run(
     events: mpsc::Receiver<scheduler::Event>,
 ) -> Result<()> {
     let store = Store::open(&config.database)?;
+    let database = config.database.canonicalize()?;
     let launcher = InteractiveLauncher::new(config, scope)?;
-    scheduler::run(store, launcher, events)
+    crate::notifications::with_native(&database, || scheduler::run(store, launcher, events))
 }
 
 impl InteractiveLauncher {
