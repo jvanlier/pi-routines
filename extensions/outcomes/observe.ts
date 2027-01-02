@@ -54,22 +54,28 @@ export default function (pi: ExtensionAPI) {
     const sequence = report(ctx, 'attach', { reason: event.reason, previous: event.previousSessionFile, parent });
     const initial = event.reason === 'startup';
     if (!sequence && !initial) return;
-    const moving = event.reason === 'resume' && parent && parent === event.previousSessionFile;
-    if (!initial && !moving) return;
+    const rebuilt = event.reason === 'resume' && parent && parent === event.previousSessionFile;
+    if (!initial && !rebuilt) return;
     // One observer per Pi runtime. Do not retain the old context after /wt-move.
     if (shared.stopTimer) clearInterval(shared.stopTimer);
     let requested = false;
     stopTimer = setInterval(() => {
       if (stopped()) { clearInterval(stopTimer); return; }
       if (!interrupted()) return;
-      if (!requested) {
-        requested = true;
-        ctx.abort();
-      }
-      // Idle alone is not proof: startup may not have submitted its initial
-      // input yet, and UI or worktree handoffs can outlive a model turn.
-      if (settled && !moving && !dialogs && ctx.isIdle() && !ctx.hasPendingMessages()) {
-        if (report(ctx, 'interrupted')) clearInterval(stopTimer);
+      try {
+        if (!requested) {
+          requested = true;
+          ctx.abort();
+        }
+        // Idle alone is not proof: startup may not have submitted its initial
+        // input yet, and UI or worktree handoffs can outlive a model turn.
+        if (settled && !moving && !dialogs && ctx.isIdle() && !ctx.hasPendingMessages()) {
+          if (report(ctx, 'interrupted')) clearInterval(stopTimer);
+        }
+      } catch {
+        // A retired Pi context may reject calls before the replacement loads.
+        // Stop this timer without claiming that the assignment stopped.
+        clearInterval(stopTimer);
       }
     }, 50);
     shared.stopTimer = stopTimer;

@@ -90,6 +90,11 @@ pub trait Launcher {
     /// This is called only after a fresh durable intent; do not retry it.
     fn launch(&mut self, launch: Launch<'_>) -> std::result::Result<(), LaunchFailure>;
 
+    /// Opt in only when all external dispatches use the store's cancellation fence.
+    fn dispatch_is_fenced(&self) -> bool {
+        false
+    }
+
     /// Observe or resume monitoring an existing assignment; never launch it.
     fn recover(&mut self, _store: &mut Store, _row: &store::Execution) -> Result<Recovery> {
         Ok(Recovery::Unknown)
@@ -159,8 +164,16 @@ impl Timer {
 /// Dropping all event senders or sending Shutdown exits the loop.
 /// Startup or scheduled state errors stop the loop rather than dispatching from
 /// untrusted state. Control request errors are returned to their caller.
-pub fn run(store: Store, mut launcher: impl Launcher, events: Receiver<Event>) -> Result<()> {
+pub fn run(store: Store, launcher: impl Launcher, events: Receiver<Event>) -> Result<()> {
     let _ledger_lock = store.lock_scheduler()?;
+    run_locked(store, launcher, events)
+}
+
+pub(crate) fn run_locked(
+    store: Store,
+    mut launcher: impl Launcher,
+    events: Receiver<Event>,
+) -> Result<()> {
     let mut engine = Engine::load(store, || SystemTime::now().into())?;
     engine.reconcile(&mut launcher)?;
     let result = engine.drive(&mut launcher, |timeout| events.recv_timeout(timeout));
@@ -218,7 +231,7 @@ impl<C: Fn() -> DateTime<Utc>> Engine<C> {
                 Recovery::NotLaunched => self.store.finish_stopped(
                     row.id,
                     at,
-                    "restart: external launch was not reserved",
+                    "restart: no assignment input released",
                 )?,
                 Recovery::Absent => self.store.finish_stopped(
                     row.id,
@@ -293,7 +306,11 @@ impl<C: Fn() -> DateTime<Utc>> Engine<C> {
                 Ok(Event::Cancel { execution, reply }) => {
                     let _ = reply.send(
                         self.store
-                            .cancel(execution, (self.now)().timestamp())
+                            .cancel(
+                                execution,
+                                (self.now)().timestamp(),
+                                launcher.dispatch_is_fenced(),
+                            )
                             .map_err(Into::into),
                     );
                 }

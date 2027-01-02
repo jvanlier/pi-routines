@@ -390,7 +390,12 @@ impl Monitor {
         guest: &GuestScope,
         reason: &str,
     ) -> Result<bool> {
-        let confirmed = self.interrupt(store, host, guest).unwrap_or(false);
+        let confirmed = self
+            .interrupt(store, host, guest, Duration::from_secs(8))
+            .unwrap_or_else(|_| {
+                GuestIdentity::load(store, self.id)
+                    .is_ok_and(|identity| identity.liveness(guest) == Liveness::Absent)
+            });
         let detail = match (reason, confirmed) {
             ("interactive cancellation", true) => "interactive cancellation: stop verified",
             ("interactive cancellation", false) => "interactive cancellation: stop unconfirmed",
@@ -410,14 +415,20 @@ impl Monitor {
         store: &Store,
         host: &HostTerminal,
         guest: &GuestScope,
+        timeout: Duration,
     ) -> Result<bool> {
-        // Publish only to the assignment-owned observer, even before a guest
-        // PID is known, so a delayed startup can suppress its initial input.
-        self.mark("interrupt")?;
-        let identity = GuestIdentity::load(store, self.id)?;
-        if identity.liveness(guest) == Liveness::Absent {
+        let identity = GuestIdentity::load(store, self.id);
+        if identity
+            .as_ref()
+            .is_ok_and(|identity| identity.liveness(guest) == Liveness::Absent)
+        {
             return Ok(true);
         }
+        host.live()?;
+        // Publish only to the original assignment's observer. Even before a
+        // guest PID is known a delayed startup must not take its initial input.
+        self.mark("interrupt")?;
+        let identity = identity?;
         let Some(runtime) = &self.runtime else {
             return Ok(false);
         };
@@ -428,35 +439,48 @@ impl Monitor {
             runtime.pid == identity.pid && runtime.process == identity.key,
             "interrupt target changed"
         );
-        host.live()?;
         ensure!(
             identity.liveness(guest) == Liveness::Live,
             "interrupt guest not proven live"
         );
-        let until = Instant::now() + Duration::from_secs(8);
+        let until = Instant::now() + timeout;
+        let mut acknowledgement = false;
         while Instant::now() < until {
-            let Some(frame) = self.next_frame()? else {
-                thread::sleep(Duration::from_millis(80));
-                continue;
-            };
-            ensure!(
-                frame.sequence == self.next_frame
-                    && frame.execution == self.id
-                    && frame.pid == runtime.pid
-                    && frame.cwd == runtime.cwd
-                    && frame.file == runtime.file
-                    && frame.session == runtime.session,
-                "interrupt evidence no longer matches runtime"
-            );
-            self.next_frame += 1;
-            match frame.kind.as_str() {
-                "interrupted" => {
-                    host.live()?;
-                    return Ok(identity.liveness(guest) != Liveness::Unknown);
+            if let Some(frame) = self.next_frame()? {
+                ensure!(
+                    frame.sequence == self.next_frame
+                        && frame.execution == self.id
+                        && frame.pid == runtime.pid
+                        && frame.cwd == runtime.cwd
+                        && frame.file == runtime.file
+                        && frame.session == runtime.session,
+                    "interrupt evidence no longer matches runtime"
+                );
+                self.next_frame += 1;
+                match frame.kind.as_str() {
+                    "interrupted" => acknowledgement = true,
+                    "turn-start" | "resume" | "human-input" | "question" => acknowledgement = false,
+                    "attach" | "move-requested" | "missed-attachment" => break,
+                    _ => (),
                 }
-                "attach" | "move-requested" | "missed-attachment" => break,
-                _ => (),
+                continue;
             }
+            // An observer file alone cannot clear exclusion. The original Core
+            // must also independently report a settled Pi on the exact tab.
+            if acknowledgement {
+                let settled = host
+                    .live()?
+                    .status
+                    .as_ref()
+                    .is_some_and(|status| status.is_pi_settled());
+                if settled
+                    && identity.liveness(guest) != Liveness::Unknown
+                    && self.next_frame()?.is_none()
+                {
+                    return Ok(true);
+                }
+            }
+            thread::sleep(Duration::from_millis(80));
         }
         Ok(identity.liveness(guest) == Liveness::Absent)
     }
@@ -1134,6 +1158,10 @@ mod tests {
             ("stop", None),
             ("db-stop", None),
             ("restart-trust", None),
+            ("restart-finalized", None),
+            ("interrupt-settled", None),
+            ("interrupt-working", None),
+            ("interrupt-stale", None),
             ("malformed", Some("malformed scoped lifecycle frame")),
             (
                 "foreign",
@@ -1181,7 +1209,7 @@ mod tests {
                     .unwrap()
             );
             let channel = store.arm_outcomes(id, &workspace).unwrap();
-            let guest = GuestScope {
+            let mut guest = GuestScope {
                 workspace: workspace.clone(),
                 mount_covers: vec![workspace.clone()],
                 session_root: root.join("sessions"),
@@ -1196,6 +1224,108 @@ mod tests {
                 instance: "unused".into(),
             };
             let mut monitor = Monitor::prepare(id, channel, None, &guest).unwrap();
+            if case.starts_with("interrupt-") {
+                use super::super::{
+                    desktop::tests::fake_core, recovery::Scope, runner::directory_identity,
+                    wrapper::process_started,
+                };
+                use std::os::unix::fs::PermissionsExt;
+                guest.lima_home = root.clone();
+                guest.limactl = root.join("synthetic-lima");
+                fs::write(&guest.limactl, "#!/bin/sh\nprintf 'running\\n'\n").unwrap();
+                fs::set_permissions(&guest.limactl, fs::Permissions::from_mode(0o700)).unwrap();
+                let instance = root.join(&guest.instance);
+                fs::create_dir(&instance).unwrap();
+                let scoped = Scope {
+                    guest,
+                    cwd: workspace.clone(),
+                    original_repo: None,
+                };
+                store
+                    .reserve_dispatch(id, &serde_json::to_string(&scoped).unwrap())
+                    .unwrap();
+                let key = "00000000-0000-0000-0000-000000000001:1234";
+                store.pin_guest(id, &json!({"pid":42,"key":key,"instance_dir":directory_identity(&instance).unwrap()}).to_string()).unwrap();
+                let socket = fake_core(&root);
+                let pid = std::process::id() as i32;
+                let pi_state = if case == "interrupt-working" {
+                    "working"
+                } else {
+                    "done"
+                };
+                fs::write(root.join("terminal.json"), json!({"address":"t1", "pid":pid, "created_ms":10,
+                    "keep":false, "state":"live", "cwd":workspace, "argv":[], "status":{"app":"pi", "state":pi_state}}).to_string()).unwrap();
+                let desktop = Desktop::connect(PathBuf::new(), &socket, None).unwrap();
+                let terminal = desktop.observe_terminal("t1").unwrap();
+                let host = HostTerminal {
+                    desktop,
+                    terminal,
+                    wrapper: WrapperProcess {
+                        pid,
+                        started: process_started(pid).unwrap(),
+                    },
+                };
+                monitor.runtime = Some(Runtime {
+                    session: "synthetic".into(),
+                    cwd: "/guest/workspace".into(),
+                    file: "/guest/sessions/test.jsonl".into(),
+                    pid: 42,
+                    process: key.into(),
+                });
+                monitor.outcome_bound = true;
+                store.cancel(id, now(), true).unwrap();
+                fs::write(monitor.root.join("1.json"), json!({"execution":id, "sequence":1, "kind":"interrupted",
+                    "session":"synthetic", "cwd":"/guest/workspace", "file":"/guest/sessions/test.jsonl",
+                    "pid":if case == "interrupt-stale" { 43 } else { 42 }}).to_string()).unwrap();
+                if case == "interrupt-working" {
+                    assert!(
+                        !monitor
+                            .interrupt(&store, &host, &scoped.guest, Duration::from_millis(150))
+                            .unwrap()
+                    );
+                    assert_eq!(
+                        store.execution(id).unwrap().unwrap().status,
+                        Status::Stopping
+                    );
+                } else {
+                    monitor
+                        .stop(&mut store, &host, &scoped.guest, "interactive cancellation")
+                        .unwrap();
+                    let row = store.execution(id).unwrap().unwrap();
+                    if case == "interrupt-settled" {
+                        assert_eq!(row.status, Status::Cancelled);
+                    } else {
+                        assert_eq!(row.status, Status::Failed);
+                        assert!(row.unresolved);
+                    }
+                }
+                assert!(monitor.root.join("interrupt").exists());
+                continue;
+            }
+            if case == "restart-finalized" {
+                let scope = super::super::recovery::Scope {
+                    guest,
+                    cwd: workspace.clone(),
+                    original_repo: None,
+                };
+                store
+                    .reserve_dispatch(id, &serde_json::to_string(&scope).unwrap())
+                    .unwrap();
+                // Simulate process loss immediately after a terminal DB commit,
+                // before either finalization marker reached the mounted channel.
+                store
+                    .finish_stopped(id, now(), "synthetic verified terminal failure")
+                    .unwrap();
+                let events = store.events(id).unwrap();
+                assert!(!monitor.root.join("finished").exists());
+                drop(store);
+                let mut store = Store::open(&database).unwrap();
+                super::super::recovery::repair_finalized(&mut store).unwrap();
+                assert!(monitor.root.join("finished").exists());
+                assert!(store.unfinished_disarms().unwrap().is_empty());
+                assert_eq!(store.events(id).unwrap(), events);
+                continue;
+            }
             if case == "restart-trust" {
                 // Crash immediately after the outcome commit, before the next
                 // ordinary observer checkpoint. The trust budget stays suspended.

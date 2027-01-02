@@ -57,6 +57,21 @@ test('interrupt acknowledges only after settle, no dialog and no queued work', {
   assert.equal(ctx.closed, false);
 });
 
+test('a rebuilt runtime can acknowledge a stop on the new worktree', { timeout: 5000 }, async t => {
+  const { hooks, root, mark, frames } = await observer(t);
+  const ctx = context(root);
+  const previous = '/synthetic/old-session.jsonl';
+  ctx.sessionManager.getHeader = () => ({ parentSession: previous });
+  await mark('replacement-1');
+  await hooks.session_start({ reason: 'resume', previousSessionFile: previous }, ctx);
+  hooks.turn_start({}, ctx);
+  await mark('interrupt');
+  while (ctx.aborted === 0) await setTimeout(20);
+  hooks.agent_settled({ aborted: true }, ctx);
+  while (!(await frames()).some(frame => frame.kind === 'interrupted')) await setTimeout(20);
+  assert.equal(ctx.closed, false);
+});
+
 test('a delayed initial runtime does not release a pending prompt after stop', async t => {
   const { hooks, root, mark, frames } = await observer(t);
   const ctx = context(root);

@@ -58,7 +58,7 @@ impl Failure {
             (
                 "failed",
                 "restart: no launch intent"
-                | "restart: external launch was not reserved"
+                | "restart: no assignment input released"
                 | "restart: original guest interrupted and verified absent"
                 | "headless interrupted: original guest verified absent"
                 | "interactive interrupted: original guest verified absent",

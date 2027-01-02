@@ -63,11 +63,15 @@ impl<I: Launcher, H: Launcher> Launcher for ModeLauncher<I, H> {
         }
     }
 
+    fn dispatch_is_fenced(&self) -> bool {
+        self.interactive.dispatch_is_fenced() && self.headless.dispatch_is_fenced()
+    }
+
     fn recover(&mut self, store: &mut Store, row: &Execution) -> Result<Recovery> {
-        if crate::definition::parse(row.definition.body.as_bytes())?.interactive {
-            self.interactive.recover(store, row)
-        } else {
-            self.headless.recover(store, row)
+        match crate::definition::parse(row.definition.body.as_bytes()) {
+            Ok(definition) if definition.interactive => self.interactive.recover(store, row),
+            Ok(_) => self.headless.recover(store, row),
+            Err(_) => Ok(Recovery::Unknown),
         }
     }
 
@@ -141,6 +145,10 @@ impl Launcher for HeadlessLauncher {
             .spawn(move || job.run(&config, &*scope, store, &stopped))
             .map_err(|_| LaunchFailure::NotStarted)?;
         Ok(())
+    }
+
+    fn dispatch_is_fenced(&self) -> bool {
+        true
     }
 
     fn repair_finalized(&mut self, store: &mut Store) -> Result<()> {
@@ -235,6 +243,7 @@ fn watch_recovered(
 ) -> Result<()> {
     // The old pipe and exit status cannot be recovered. Monitor the original
     // guest, but never manufacture clean exit from a sealed outcome or absence.
+    let mut missed_probes = 0;
     while !stopped.load(Ordering::Acquire) {
         let row = store
             .execution(id)?
@@ -274,7 +283,7 @@ fn watch_recovered(
             break;
         }
         match identity.liveness(scope) {
-            Liveness::Live => thread::sleep(Duration::from_secs(1)),
+            Liveness::Live => missed_probes = 0,
             Liveness::Absent => {
                 store.finish_stopped(
                     id,
@@ -284,6 +293,11 @@ fn watch_recovered(
                 break;
             }
             Liveness::Unknown => {
+                missed_probes += 1;
+                if missed_probes < 3 {
+                    thread::sleep(Duration::from_secs(1));
+                    continue;
+                }
                 store.record_monitor_fault(
                     id,
                     now(),
@@ -292,6 +306,7 @@ fn watch_recovered(
                 break;
             }
         }
+        thread::sleep(Duration::from_secs(1));
     }
     Ok(())
 }

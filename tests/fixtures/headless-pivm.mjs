@@ -2,6 +2,7 @@
 // Synthetic PiVM/Lima subprocesses. No sockets, Pi, private reads or VM operations.
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 
 const session = 'synthetic-session';
@@ -15,6 +16,13 @@ if (basename(process.argv[1]) === 'limactl') {
     process.exit(0);
   }
   if (args.at(-1) === '1234') {
+    if (args.includes('synthetic-boot-loss')) {
+      const [shell, flags, script, ...rest] = args.slice(args.indexOf('--') + 1);
+      if (shell !== '/bin/sh' || flags !== '-ec') process.exit(1);
+      const proc = join(process.env.LIMA_HOME, 'synthetic-proc');
+      const probe = spawnSync(shell, [flags, script.replaceAll('/proc', proc), ...rest], { stdio: 'inherit' });
+      process.exit(probe.status ?? 1);
+    }
     if (args.includes('synthetic-cancellable')) {
       console.log(existsSync(terminated) ? 'stopped' : 'running');
       process.exit(0);

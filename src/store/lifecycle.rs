@@ -36,12 +36,12 @@ impl Store {
         Ok(file)
     }
 
-    pub(crate) fn cancel(&mut self, id: i64, at: i64) -> Result<Cancellation> {
+    pub(crate) fn cancel(&mut self, id: i64, at: i64, fenced: bool) -> Result<Cancellation> {
         let tx = self.0.transaction_with_behavior(Immediate)?;
-        let (status, dispatched, unresolved): (Status, bool, bool) = tx.query_row(
-            "SELECT status, dispatch_started, unresolved FROM executions WHERE id = ?1",
+        let (status, dispatched, unresolved, intent): (Status, bool, bool, bool) = tx.query_row(
+            "SELECT status, dispatch_started, unresolved, intent_at IS NOT NULL FROM executions WHERE id = ?1",
             [id],
-            |row| Ok((Status::read(row, "status")?, row.get(1)?, row.get(2)?)),
+            |row| Ok((Status::read(row, "status")?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
         let result = if unresolved {
             Cancellation::Unresolved
@@ -62,7 +62,21 @@ impl Store {
                     false,
                 )?;
             }
-            if dispatched {
+            if intent && !fenced {
+                Self::stage_next(
+                    &tx,
+                    id,
+                    None,
+                    at,
+                    EventKind::Transition {
+                        to: Status::Failed,
+                        unresolved: true,
+                    },
+                    "launcher cannot confirm cancellation",
+                    false,
+                )?;
+                Cancellation::Unresolved
+            } else if dispatched {
                 Cancellation::Stopping
             } else {
                 Self::stage_next(
@@ -104,8 +118,8 @@ impl Store {
     #[cfg(target_os = "macos")]
     pub(crate) fn launch_state(&self, id: i64) -> Result<LaunchState> {
         Ok(self.0.query_row(
-            "SELECT dispatch_scope, guest_identity, desktop_identity, monitor_cursor FROM executions WHERE id = ?1",
-            [id], |r| Ok(LaunchState { scope: r.get(0)?, guest: r.get(1)?, desktop: r.get(2)?, cursor: r.get(3)? }),
+            "SELECT dispatch_scope, guest_identity, desktop_identity, monitor_cursor, wrapper_redeemed FROM executions WHERE id = ?1",
+            [id], |r| Ok(LaunchState { scope: r.get(0)?, guest: r.get(1)?, desktop: r.get(2)?, cursor: r.get(3)?, redeemed: r.get(4)? }),
         )?)
     }
 
@@ -177,6 +191,7 @@ pub(crate) struct LaunchState {
     pub guest: Option<String>,
     pub desktop: Option<String>,
     pub cursor: Option<String>,
+    pub redeemed: bool,
 }
 
 #[cfg(target_os = "macos")]

@@ -79,6 +79,10 @@ pub struct ProgramStatus {
 }
 
 impl ProgramStatus {
+    pub(super) fn is_pi_settled(&self) -> bool {
+        self.app.as_deref() == Some("pi") && matches!(self.state.as_str(), "idle" | "done")
+    }
+
     pub fn is_project_trust(&self) -> bool {
         self.state == "blocked"
             && self.app.as_deref() == Some("pi")
@@ -428,7 +432,10 @@ fn core_rpc(
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         ensure!(!remaining.is_zero(), "Core reply timed out");
-        stream.set_read_timeout(Some(remaining))?;
+        // Darwin can reject a fractional timeout that rounds up across a
+        // whole second in the kernel. Use millisecond precision for Core IO.
+        let millis = u64::try_from(remaining.as_millis()).context("Core deadline out of range")?;
+        stream.set_read_timeout(Some(Duration::from_millis(millis.max(1))))?;
         let size = stream.read(&mut buffer)?;
         ensure!(size > 0, "Core closed without a reply");
         let end = buffer[..size].iter().position(|&byte| byte == b'\n');
@@ -572,6 +579,7 @@ pub(super) mod tests {
         let path = cwd.join("core.sock");
         let listener = UnixListener::bind(&path).unwrap();
         let generation = cwd.join("generation");
+        let terminal = cwd.join("terminal.json");
         fs::write(&generation, "first").unwrap();
         thread::spawn(move || {
             for stream in listener.incoming() {
@@ -581,12 +589,18 @@ pub(super) mod tests {
                     break;
                 }
                 let request: Value = serde_json::from_str(&line).unwrap();
-                assert_eq!(
-                    request,
-                    json!({"jsonrpc":"2.0","id":1,"method":"server.status","params":{}})
-                );
-                let id = fs::read_to_string(&generation).unwrap();
-                let reply = json!({"jsonrpc":"2.0","id":1,"result":{"core":{"id":id},"pid":std::process::id()}});
+                let result = if request["method"] == "terminal.get" {
+                    assert_eq!(request["params"]["terminal"], "t1");
+                    serde_json::from_slice::<Value>(&fs::read(&terminal).unwrap()).unwrap()
+                } else {
+                    assert_eq!(
+                        request,
+                        json!({"jsonrpc":"2.0","id":1,"method":"server.status","params":{}})
+                    );
+                    let id = fs::read_to_string(&generation).unwrap();
+                    json!({"core":{"id":id},"pid":std::process::id()})
+                };
+                let reply = json!({"jsonrpc":"2.0","id":1,"result":result});
                 writeln!(stream, "{reply}").unwrap();
             }
         });
@@ -669,6 +683,28 @@ printf '%s\n' "$1" >> "$(dirname "$0")/commands"
     }
 
     #[test]
+    fn reattach_requires_the_original_core_and_terminal_generation() {
+        let fixture = tempfile::tempdir_in("/private/tmp").unwrap();
+        let cwd = fixture.path();
+        let socket = fake_core(cwd);
+        let terminal = cwd.join("terminal.json");
+        let snapshot = |created_ms| {
+            json!({"address":"t1", "pid":std::process::id(), "created_ms":created_ms,
+            "keep":false, "state":"live", "cwd":cwd, "argv":[], "status":{"app":"pi", "state":"done"}})
+        };
+        fs::write(&terminal, snapshot(10).to_string()).unwrap();
+        let desktop = Desktop::connect(PathBuf::new(), &socket, None).unwrap();
+        let current = desktop.observe_terminal("t1").unwrap();
+        let (_, same) = Desktop::reattach(desktop.pin(&current)).unwrap();
+        assert!(same.status.unwrap().is_pi_settled());
+        fs::write(&terminal, snapshot(11).to_string()).unwrap();
+        assert!(Desktop::reattach(desktop.pin(&current)).is_err());
+        fs::write(&terminal, snapshot(10).to_string()).unwrap();
+        fs::write(cwd.join("generation"), "not-original").unwrap();
+        assert!(Desktop::reattach(desktop.pin(&current)).is_err());
+    }
+
+    #[test]
     fn creates_one_local_first_tab_then_requires_its_exact_local_space() {
         let fixture = tempfile::tempdir_in("/private/tmp").unwrap();
         let cwd = fixture.path().canonicalize().unwrap();
@@ -734,6 +770,14 @@ esac
             assert!(!cwd.join("verb").exists());
         }
         fs::write(&listing, "[]").unwrap();
+        assert!(
+            desktop
+                .allocate_tracked("Fixture", "test:cancelled", &cwd, &argv, || anyhow::bail!(
+                    "cancelled before external launch"
+                ))
+                .is_err()
+        );
+        assert!(!cwd.join("verb").exists());
         fs::write(cwd.join("lose-reply"), "").unwrap();
         let attempted = Cell::new(0);
         let error = desktop.allocate_tracked("Fixture", "test:lost #3", &cwd, &argv, || {

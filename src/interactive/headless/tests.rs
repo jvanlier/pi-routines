@@ -185,7 +185,7 @@ fn pending_cancel_fences_dispatch_and_active_cancel_requires_guest_evidence() {
     let pending = Fixture::new(now(), "");
     let mut store = pending.store();
     assert_eq!(
-        store.cancel(pending.id, now()).unwrap(),
+        store.cancel(pending.id, now(), true).unwrap(),
         store::Cancellation::Confirmed
     );
     assert!(!store.reserve_dispatch(pending.id, "unused").unwrap());
@@ -204,7 +204,7 @@ fn pending_cancel_fences_dispatch_and_active_cancel_requires_guest_evidence() {
             thread::sleep(POLL);
         }
         assert_eq!(
-            store.cancel(active.id, now()).unwrap(),
+            store.cancel(active.id, now(), true).unwrap(),
             store::Cancellation::Stopping
         );
         let (detail, unresolved, status) = if instance == "synthetic-live" {
@@ -237,6 +237,11 @@ fn recovered_headless_watches_original_guest_without_reopening_rpc() {
     guest
         .validate(&fixture.workspace, &fixture.database)
         .unwrap();
+    let row = store.execution(fixture.id).unwrap().unwrap();
+    assert!(matches!(
+        launcher.recover(&mut store, &row).unwrap(),
+        Recovery::NotLaunched
+    ));
     let channel = store.arm_outcomes(fixture.id, &guest.workspace).unwrap();
     let scope = LaunchScope {
         guest,
@@ -246,6 +251,10 @@ fn recovered_headless_watches_original_guest_without_reopening_rpc() {
     store
         .reserve_dispatch(fixture.id, &serde_json::to_string(&scope).unwrap())
         .unwrap();
+    assert!(matches!(
+        launcher.recover(&mut store, &row).unwrap(),
+        Recovery::Unknown
+    ));
     let loader = channel.headless_extension().unwrap();
     let identity = GuestIdentity::bind(&scope.guest, 42, &scope.cwd, &loader).unwrap();
     store
@@ -258,7 +267,7 @@ fn recovered_headless_watches_original_guest_without_reopening_rpc() {
     ));
     assert_eq!(launcher.liveness(&store, &row), Liveness::Live);
     assert_eq!(
-        store.cancel(fixture.id, now()).unwrap(),
+        store.cancel(fixture.id, now(), true).unwrap(),
         store::Cancellation::Stopping
     );
     assert_eq!(
@@ -277,6 +286,52 @@ fn recovered_headless_watches_original_guest_without_reopening_rpc() {
     fs::rename(&original, original.with_extension("old")).unwrap();
     fs::create_dir(&original).unwrap();
     assert_eq!(launcher.liveness(&store, &row), Liveness::Unknown);
+}
+
+#[test]
+fn reboot_loss_requires_a_valid_boot_observation_in_the_same_instance() {
+    let fixture = Fixture::new(now(), "");
+    let mut launcher = fixture.adapter("blocked", "synthetic-boot-loss");
+    let mut store = fixture.store();
+    let mut guest = (launcher.scope)(&fixture.workspace).unwrap();
+    guest
+        .validate(&fixture.workspace, &fixture.database)
+        .unwrap();
+    let channel = store.arm_outcomes(fixture.id, &guest.workspace).unwrap();
+    let scope = LaunchScope {
+        guest,
+        cwd: fixture.workspace.clone(),
+        original_repo: None,
+    };
+    store
+        .reserve_dispatch(fixture.id, &serde_json::to_string(&scope).unwrap())
+        .unwrap();
+    let identity = GuestIdentity::bind(
+        &scope.guest,
+        42,
+        &scope.cwd,
+        &channel.headless_extension().unwrap(),
+    )
+    .unwrap();
+    store
+        .pin_guest(fixture.id, &serde_json::to_string(&identity).unwrap())
+        .unwrap();
+    let proc = scope.guest.lima_home.join("synthetic-proc");
+    let boot = proc.join("sys/kernel/random/boot_id");
+    fs::create_dir_all(boot.parent().unwrap()).unwrap();
+    fs::create_dir(proc.join("self")).unwrap();
+    fs::write(proc.join("self/stat"), "synthetic\n").unwrap();
+    let row = store.execution(fixture.id).unwrap().unwrap();
+    assert!(matches!(
+        launcher.recover(&mut store, &row).unwrap(),
+        Recovery::Unknown
+    ));
+    fs::write(&boot, "00000000-0000-0000-0000-000000000002\n").unwrap();
+    assert!(matches!(
+        launcher.recover(&mut store, &row).unwrap(),
+        Recovery::Absent
+    ));
+    assert!(!fixture.workspace.join("delivery-count").exists());
 }
 
 #[test]

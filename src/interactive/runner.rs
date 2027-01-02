@@ -162,9 +162,10 @@ pub fn run(
     events: mpsc::Receiver<scheduler::Event>,
 ) -> Result<()> {
     let store = Store::open(&config.database)?;
-    let database = config.database.canonicalize()?;
+    let _ledger_lock = store.lock_scheduler()?;
+    let database = private_database(&config.database)?;
     let launcher = InteractiveLauncher::new(config, scope)?;
-    crate::notifications::with_native(&database, || scheduler::run(store, launcher, events))
+    crate::notifications::with_native(&database, || scheduler::run_locked(store, launcher, events))
 }
 
 /// Compose both modes with the same private store and durable native notifier.
@@ -174,6 +175,7 @@ pub fn run_both(
     events: mpsc::Receiver<scheduler::Event>,
 ) -> Result<()> {
     let store = Store::open(&config.database)?;
+    let _ledger_lock = store.lock_scheduler()?;
     let database = private_database(&config.database)?;
     let scope = Arc::new(scope);
     let headless = super::headless::HeadlessLauncher::new(
@@ -192,7 +194,7 @@ pub fn run_both(
         interactive,
         headless,
     };
-    crate::notifications::with_native(&database, || scheduler::run(store, launcher, events))
+    crate::notifications::with_native(&database, || scheduler::run_locked(store, launcher, events))
 }
 
 impl InteractiveLauncher {
@@ -424,6 +426,10 @@ impl Launcher for InteractiveLauncher {
             .map_err(|_| LaunchFailure::NotStarted)
     }
 
+    fn dispatch_is_fenced(&self) -> bool {
+        true
+    }
+
     fn repair_finalized(&mut self, store: &mut Store) -> Result<()> {
         recovery::repair_finalized(store)
     }
@@ -441,11 +447,17 @@ impl Launcher for InteractiveLauncher {
         if !store.dispatched(row.id)? {
             return Ok(Recovery::NotLaunched);
         }
+        let launch = store.launch_state(row.id)?;
+        if launch.desktop.is_some() && !launch.redeemed {
+            return Ok(Recovery::NotLaunched);
+        }
         let Ok(scope) = Scope::load(store, row.id) else {
             return Ok(Recovery::Unknown);
         };
         if let Ok(identity) = GuestIdentity::load(store, row.id) {
             match identity.liveness(&scope.guest) {
+                // Uncommitted on-disk frames cannot prove that the settle
+                // preceded the loss of the original terminal or guest.
                 Liveness::Absent => return Ok(Recovery::Absent),
                 Liveness::Unknown => return Ok(Recovery::Unknown),
                 Liveness::Live => (),
@@ -507,13 +519,23 @@ fn check_startup_budget(claimed_at: i64) -> Result<()> {
 }
 
 fn fail(store: &mut Store, id: i64, creating: bool, error: &anyhow::Error) {
-    if store
-        .execution(id)
-        .ok()
-        .flatten()
-        .is_some_and(|row| !row.status.active())
-    {
-        return;
+    if let Ok(Some(row)) = store.execution(id) {
+        if !row.status.active() {
+            return;
+        }
+        if row.status == Status::Stopping
+            && store
+                .launch_state(id)
+                .is_ok_and(|launch| launch.desktop.is_some() && !launch.redeemed)
+        {
+            if store
+                .finish_stopped(id, now(), "Desktop prompt grant was not released")
+                .is_err()
+            {
+                eprintln!("Interactive assignment {id}: could not persist cancellation");
+            }
+            return;
+        }
     }
     let detail = if matches!(
         error.downcast_ref::<ObservationLoss>(),
