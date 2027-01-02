@@ -820,6 +820,94 @@ fn forward_jump_checkpoint_warns_after_reversal_and_never_rewinds() {
 }
 
 #[test]
+fn recovery_excludes_ambiguity_and_resolution_audits_without_launching() {
+    struct RecoveryProbe(Liveness);
+    impl Launcher for RecoveryProbe {
+        fn launch(&mut self, _: Launch<'_>) -> std::result::Result<(), LaunchFailure> {
+            panic!("recovery must not replay an assignment")
+        }
+        fn liveness(&mut self, _: &Store, _: &store::Execution) -> Liveness {
+            self.0
+        }
+    }
+
+    let h = Harness::new("2026-07-13T08:59:00Z");
+    let repo = h.repo("recovery");
+    weekday(&repo);
+    let id = RoutineId::new("home", "journal").unwrap();
+    let mut engine = h.start();
+    engine.deploy("home", &repo).unwrap();
+    let mut initial_launcher = FakeLauncher {
+        db: h.db.clone(),
+        calls: vec![],
+        failure: None,
+        deferrals: vec![],
+    };
+    let ManualOutcome::HandedOff(execution) =
+        engine.manual(&mut initial_launcher, &id, None).unwrap()
+    else {
+        panic!("expected a launch intent")
+    };
+    drop(engine);
+    let mut restarted = h.start();
+    let mut launcher = RecoveryProbe(Liveness::Live);
+    restarted.reconcile(&mut launcher).unwrap();
+    let failed = restarted.store.execution(execution).unwrap().unwrap();
+    assert_eq!(failed.status, Status::Failed);
+    assert!(failed.unresolved);
+    assert_eq!(
+        restarted.manual(&mut launcher, &id, None).unwrap(),
+        ManualOutcome::Blocked(execution)
+    );
+    assert!(
+        restarted
+            .resolve(&mut launcher, execution, "owner", Some("checked guest"))
+            .is_err()
+    );
+    launcher.0 = Liveness::Unknown;
+    assert!(
+        restarted
+            .resolve(&mut launcher, execution, "owner", None)
+            .is_err()
+    );
+    let stale_version = restarted.store.evidence_version(execution).unwrap();
+    restarted
+        .resolve(
+            &mut launcher,
+            execution,
+            "owner",
+            Some("checked original guest separately"),
+        )
+        .unwrap();
+    let mut concurrent = Store::open(&h.db).unwrap();
+    assert!(
+        concurrent
+            .resolve_checked(
+                execution,
+                stale_version,
+                h.clock.read().timestamp(),
+                "other",
+                "stale confirmation"
+            )
+            .is_err()
+    );
+    let row = restarted.store.execution(execution).unwrap().unwrap();
+    assert_eq!(row.status, Status::Failed);
+    assert_eq!(row.finalized_at, failed.finalized_at);
+    assert!(!row.unresolved);
+    let events = restarted.store.events(execution).unwrap();
+    let audit = events.last().unwrap();
+    assert_eq!(audit.kind, "resolved");
+    assert_eq!(audit.value.as_deref(), Some("owner"));
+    assert_eq!(audit.at, h.clock.read().timestamp());
+    assert_eq!(
+        audit.detail,
+        "owner confirmed independent verification: checked original guest separately"
+    );
+    assert_eq!(initial_launcher.calls.len(), 1);
+}
+
+#[test]
 fn launch_failures_and_pre_intent_loss_do_not_replay() {
     let mut h = Harness::new("2026-07-13T08:00:00Z");
     let repo = h.repo("a");

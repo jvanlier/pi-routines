@@ -33,6 +33,17 @@ pub enum Event {
         at: Option<String>,
         reply: Sender<Result<ManualOutcome>>,
     },
+    Cancel {
+        execution: i64,
+        reply: Sender<Result<store::Cancellation>>,
+    },
+    Resolve {
+        execution: i64,
+        // The embedding supplies the authenticated local actor, not guest input.
+        actor: String,
+        independent_verification: Option<String>,
+        reply: Sender<Result<()>>,
+    },
     Wake,
     Shutdown,
 }
@@ -60,10 +71,39 @@ pub enum LaunchFailure {
     Uncertain,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Liveness {
+    Live,
+    Absent,
+    Unknown,
+}
+
+pub enum Recovery {
+    Watching,
+    NotLaunched,
+    Absent,
+    Unknown,
+}
+
 pub trait Launcher {
     /// Hand off one assignment without waiting for its work or reporting success.
     /// This is called only after a fresh durable intent; do not retry it.
     fn launch(&mut self, launch: Launch<'_>) -> std::result::Result<(), LaunchFailure>;
+
+    /// Observe or resume monitoring an existing assignment; never launch it.
+    fn recover(&mut self, _store: &mut Store, _row: &store::Execution) -> Result<Recovery> {
+        Ok(Recovery::Unknown)
+    }
+
+    /// Retry the post-commit disarm for finalized assignments, without rearming.
+    fn repair_finalized(&mut self, _store: &mut Store) -> Result<()> {
+        Ok(())
+    }
+
+    /// Probe only the original guest, never start it. Errors are inconclusive.
+    fn liveness(&mut self, _store: &Store, _row: &store::Execution) -> Liveness {
+        Liveness::Unknown
+    }
 
     /// Wall time is behind an already consumed tick; automatic runs cannot
     /// resume before the next tick above that checkpoint.
@@ -117,12 +157,15 @@ impl Timer {
 
 /// The scheduler exclusively owns the store and applies control events serially.
 /// Dropping all event senders or sending Shutdown exits the loop.
-/// Live lifecycle monitoring and evidence-based reattachment are separate milestones.
 /// Startup or scheduled state errors stop the loop rather than dispatching from
 /// untrusted state. Control request errors are returned to their caller.
 pub fn run(store: Store, mut launcher: impl Launcher, events: Receiver<Event>) -> Result<()> {
-    Engine::load(store, || SystemTime::now().into())?
-        .drive(&mut launcher, |timeout| events.recv_timeout(timeout))
+    let _ledger_lock = store.lock_scheduler()?;
+    let mut engine = Engine::load(store, || SystemTime::now().into())?;
+    engine.reconcile(&mut launcher)?;
+    let result = engine.drive(&mut launcher, |timeout| events.recv_timeout(timeout));
+    drop(launcher);
+    result
 }
 
 struct Engine<C> {
@@ -163,6 +206,72 @@ impl<C: Fn() -> DateTime<Utc>> Engine<C> {
         Ok(Self { store, now, timers })
     }
 
+    fn reconcile(&mut self, launcher: &mut impl Launcher) -> Result<()> {
+        for row in self.store.unsettled()? {
+            let at = (self.now)().timestamp();
+            if row.unresolved {
+                // Failed history and exclusion survive restart until explicit resolution.
+                continue;
+            }
+            match launcher.recover(&mut self.store, &row)? {
+                Recovery::Watching => (),
+                Recovery::NotLaunched => self.store.finish_stopped(
+                    row.id,
+                    at,
+                    "restart: external launch was not reserved",
+                )?,
+                Recovery::Absent => self.store.finish_stopped(
+                    row.id,
+                    at,
+                    "restart: original guest interrupted and verified absent",
+                )?,
+                Recovery::Unknown => {
+                    let detail = if row.status == Status::Stopping {
+                        "restart: stop remains unconfirmed"
+                    } else if row.process_ref.is_none() {
+                        "restart: launch remains unconfirmed"
+                    } else {
+                        "restart: original guest liveness remains unconfirmed"
+                    };
+                    self.store.record_monitor_fault(row.id, at, detail)?;
+                }
+            }
+        }
+        launcher.repair_finalized(&mut self.store)
+    }
+
+    fn resolve(
+        &mut self,
+        launcher: &mut impl Launcher,
+        id: i64,
+        actor: &str,
+        confirmation: Option<&str>,
+    ) -> Result<()> {
+        let version = self.store.evidence_version(id)?;
+        let row = self.store.execution(id)?.context("execution not found")?;
+        ensure!(
+            row.unresolved && !row.status.active(),
+            "execution is not an inactive unresolved assignment"
+        );
+        let detail = match launcher.liveness(&self.store, &row) {
+            Liveness::Live => anyhow::bail!("original guest is still live"),
+            Liveness::Absent => "original guest independently verified absent".to_owned(),
+            Liveness::Unknown => {
+                let evidence = confirmation
+                    .filter(|value| {
+                        !value.trim().is_empty()
+                            && value.len() <= 960
+                            && !value.chars().any(char::is_control)
+                    })
+                    .context("guest state inconclusive; independent owner verification required")?;
+                format!("owner confirmed independent verification: {evidence}")
+            }
+        };
+        self.store
+            .resolve_checked(id, version, (self.now)().timestamp(), actor, &detail)?;
+        Ok(())
+    }
+
     fn drive(
         &mut self,
         launcher: &mut impl Launcher,
@@ -180,6 +289,26 @@ impl<C: Fn() -> DateTime<Utc>> Engine<C> {
                 }
                 Ok(Event::Manual { id, at, reply }) => {
                     let _ = reply.send(self.manual(launcher, &id, at.as_deref()));
+                }
+                Ok(Event::Cancel { execution, reply }) => {
+                    let _ = reply.send(
+                        self.store
+                            .cancel(execution, (self.now)().timestamp())
+                            .map_err(Into::into),
+                    );
+                }
+                Ok(Event::Resolve {
+                    execution,
+                    actor,
+                    independent_verification,
+                    reply,
+                }) => {
+                    let _ = reply.send(self.resolve(
+                        launcher,
+                        execution,
+                        &actor,
+                        independent_verification.as_deref(),
+                    ));
                 }
                 Ok(Event::Wake) | Err(RecvTimeoutError::Timeout) => {}
                 Ok(Event::Shutdown) | Err(RecvTimeoutError::Disconnected) => return Ok(()),

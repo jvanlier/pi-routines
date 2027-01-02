@@ -17,10 +17,14 @@ const MIGRATIONS: &[&str] = &[
     include_str!("store/002.sql"),
     include_str!("store/003.sql"),
     include_str!("store/004.sql"),
+    include_str!("store/005.sql"),
 ];
 
 #[path = "store/notices.rs"]
 pub(crate) mod notices;
+
+mod lifecycle;
+pub use lifecycle::Cancellation;
 
 #[path = "store/outcomes/mod.rs"]
 pub mod outcomes;
@@ -182,7 +186,7 @@ impl Status {
         }
     }
 
-    fn active(self) -> bool {
+    pub(crate) fn active(self) -> bool {
         matches!(
             self,
             Self::Starting | Self::Working | Self::Waiting | Self::Stopping
@@ -703,7 +707,6 @@ impl Store {
 
     /// Keep exclusion even if the outcome channel, cursor, or evidence is invalid.
     /// A fault never rewrites an outcome that was already committed.
-    #[cfg(target_os = "macos")]
     pub(crate) fn record_monitor_fault(&mut self, id: i64, at: i64, detail: &str) -> Result<()> {
         let tx = self.0.transaction_with_behavior(Immediate)?;
         let status = tx.query_row("SELECT status FROM executions WHERE id = ?1", [id], |row| {

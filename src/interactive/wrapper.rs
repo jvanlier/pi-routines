@@ -328,6 +328,15 @@ impl Rendezvous {
             "wrapper peer changed or started in the wrong directory"
         );
         prepare_reply(&candidate)?;
+        store.record_next(
+            pending.execution,
+            super::runner::now(),
+            crate::store::EventKind::Process(&format!(
+                "wrapper:{pid}:{}:{}",
+                peer_at_connect.started.0, peer_at_connect.started.1
+            )),
+            "original host PiVM launcher",
+        )?;
         ensure!(
             pending
                 .redeem(store, &argv[2], &terminal.address)?

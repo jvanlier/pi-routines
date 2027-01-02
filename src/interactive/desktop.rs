@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
@@ -32,7 +32,7 @@ pub struct Desktop {
     gui: Option<ProcessIdentity>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct CoreGeneration {
     id: String,
     pid: i32,
@@ -40,6 +40,15 @@ struct CoreGeneration {
 }
 
 type ProcessIdentity = (i32, (u64, u64));
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct TerminalIdentity {
+    socket: PathBuf,
+    generation: CoreGeneration,
+    address: String,
+    pid: i32,
+    created_ms: i64,
+}
 
 #[derive(Deserialize)]
 pub struct Allocation {
@@ -79,6 +88,35 @@ impl ProgramStatus {
 }
 
 impl Desktop {
+    pub(super) fn pin(&self, terminal: &Terminal) -> TerminalIdentity {
+        TerminalIdentity {
+            socket: self.core_socket.clone(),
+            generation: self.generation.clone(),
+            address: terminal.address.clone(),
+            pid: terminal.pid,
+            created_ms: terminal.created_ms,
+        }
+    }
+
+    pub(super) fn reattach(pin: TerminalIdentity) -> Result<(Self, Terminal)> {
+        // Observe only the saved Core generation. No Desktop CLI, GUI check,
+        // allocation or restoration is needed to monitor an existing tab.
+        let desktop = Self {
+            app: PathBuf::new(),
+            core_socket: pin.socket,
+            generation: pin.generation,
+            gui: None,
+        };
+        let terminal = desktop.observe_terminal(&pin.address)?;
+        ensure!(
+            terminal.pid == pin.pid
+                && terminal.created_ms == pin.created_ms
+                && !terminal.keep
+                && terminal.state == "live",
+            ObservationLoss::Identity
+        );
+        Ok((desktop, terminal))
+    }
     pub(super) fn connect(
         app: PathBuf,
         core_socket: &Path,
@@ -146,7 +184,7 @@ impl Desktop {
         cwd: &Path,
         argv: &[String; 3],
     ) -> Result<Allocation> {
-        self.allocate_tracked(space, name, cwd, argv, || {})
+        self.allocate_tracked(space, name, cwd, argv, || Ok(()))
     }
 
     pub(super) fn allocate_tracked(
@@ -155,7 +193,7 @@ impl Desktop {
         name: &str,
         cwd: &Path,
         argv: &[String; 3],
-        creating: impl FnOnce(),
+        creating: impl FnOnce() -> Result<()>,
     ) -> Result<Allocation> {
         ensure!(
             Path::new(&argv[0]).is_absolute() && argv[1] == MODE && valid_reference(&argv[2]),
@@ -205,7 +243,7 @@ impl Desktop {
         self.check_gui()?;
         self.verify_generation(COMMAND_TIMEOUT)?;
         self.check_gui()?;
-        creating();
+        creating()?;
         let response = json_command(&self.app, &["do", command, &request])?;
         let result: Allocation =
             serde_json::from_value(response).context("unsupported Desktop create reply")?;
@@ -699,7 +737,8 @@ esac
         fs::write(cwd.join("lose-reply"), "").unwrap();
         let attempted = Cell::new(0);
         let error = desktop.allocate_tracked("Fixture", "test:lost #3", &cwd, &argv, || {
-            attempted.set(attempted.get() + 1)
+            attempted.set(attempted.get() + 1);
+            Ok(())
         });
         assert!(error.is_err());
         assert_eq!(attempted.get(), 1);

@@ -21,17 +21,19 @@ use super::{
     desktop::{Desktop, OBSERVATION_TIMEOUT, bounded_command_for},
     monitor::{HostTerminal, Monitor},
     preflight,
+    recovery::{self, GuestIdentity, Scope},
     wrapper::{Recipe, Rendezvous, validate_prompt},
 };
 use crate::{
-    scheduler::{self, Launch, LaunchFailure, Launcher},
-    store::{EventKind, Status, Store},
+    scheduler::{self, Launch, LaunchFailure, Launcher, Liveness, Recovery},
+    store::{EventKind, Execution, Status, Store},
 };
 
 /// Supplied by trusted host setup for the exact canonical cwd, after verifying
 /// the installed PiVM mount plan and instance. This is not opened from a routine
 /// or a guest report. Covers must include every host mount (a canonical
 /// ancestor is sufficient) for the enforced no-handoffs mode.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct GuestScope {
     pub workspace: PathBuf,
     pub mount_covers: Vec<PathBuf>,
@@ -141,6 +143,7 @@ pub struct InteractiveLauncher {
     queue: SyncSender<Job>,
     stopped: Arc<AtomicBool>,
     home: PathBuf,
+    database: PathBuf,
 }
 
 struct Job {
@@ -161,6 +164,34 @@ pub fn run(
     let store = Store::open(&config.database)?;
     let database = config.database.canonicalize()?;
     let launcher = InteractiveLauncher::new(config, scope)?;
+    crate::notifications::with_native(&database, || scheduler::run(store, launcher, events))
+}
+
+/// Compose both modes with the same private store and durable native notifier.
+pub fn run_both(
+    config: Config,
+    scope: impl Fn(&Path) -> Result<GuestScope> + Send + Sync + 'static,
+    events: mpsc::Receiver<scheduler::Event>,
+) -> Result<()> {
+    let store = Store::open(&config.database)?;
+    let database = private_database(&config.database)?;
+    let scope = Arc::new(scope);
+    let headless = super::headless::HeadlessLauncher::new(
+        super::headless::Config {
+            home: config.home.clone(),
+            database: database.clone(),
+            pivm: config.pivm.clone(),
+        },
+        {
+            let scope = scope.clone();
+            move |cwd| scope(cwd)
+        },
+    )?;
+    let interactive = InteractiveLauncher::new(config, move |cwd| scope(cwd))?;
+    let launcher = super::headless::ModeLauncher {
+        interactive,
+        headless,
+    };
     crate::notifications::with_native(&database, || scheduler::run(store, launcher, events))
 }
 
@@ -221,6 +252,7 @@ impl InteractiveLauncher {
         );
         let database = private_database(&config.database)?;
         let mut store = Store::open(&database)?;
+        let worker_database = database.clone();
         let pivm = config.pivm.canonicalize()?;
         let (queue, receiver) = mpsc::sync_channel::<Job>(32);
         let stopped = Arc::new(AtomicBool::new(false));
@@ -233,6 +265,7 @@ impl InteractiveLauncher {
         thread::Builder::new()
             .name("desktop-launch".into())
             .spawn(move || {
+                let database = worker_database;
                 // Exactly one coordinator serializes local space selection and create.
                 while let Ok(job) = receiver.recv() {
                     let id = job.pending.execution;
@@ -287,12 +320,27 @@ impl InteractiveLauncher {
                         let argv = rendezvous.argv(&job.pending)?;
                         ensure!(!stop_worker.load(Ordering::Acquire), "launcher stopped");
                         check_startup_budget(row.claimed_at)?;
+                        let scope = Scope {
+                            guest: guest.clone(),
+                            cwd: job.cwd.clone(),
+                            original_repo,
+                        };
+                        let scope = serde_json::to_string(&scope)?;
                         let allocation = desktop.allocate_tracked(
                             &job.space,
                             &job.name,
                             &job.cwd,
                             &argv,
-                            || creating = true,
+                            || {
+                                ensure!(!stop_worker.load(Ordering::Acquire), "launcher stopped");
+                                check_startup_budget(row.claimed_at)?;
+                                ensure!(
+                                    store.reserve_dispatch(row.id, &scope)?,
+                                    "dispatch no longer authorized"
+                                );
+                                creating = true;
+                                Ok(())
+                            },
                         )?;
                         let terminal = desktop.terminal(&allocation.terminal)?;
                         ensure!(
@@ -310,18 +358,10 @@ impl InteractiveLauncher {
                             EventKind::Terminal(&terminal.address),
                             "exact Desktop terminal",
                         )?;
+                        store.pin_desktop(row.id, &serde_json::to_string(&desktop.pin(&kept))?)?;
                         ensure!(!stop_worker.load(Ordering::Acquire), "launcher stopped");
                         let process =
                             rendezvous.release(&job.pending, &mut store, &desktop, &kept)?;
-                        store.record_next(
-                            row.id,
-                            now(),
-                            EventKind::Process(&format!(
-                                "wrapper:{}:{}:{}",
-                                process.pid, process.started.0, process.started.1
-                            )),
-                            "original host PiVM launcher",
-                        )?;
                         let stopped = stop_worker.clone();
                         thread::Builder::new()
                             .name(format!("desktop-monitor-{}", row.id))
@@ -352,6 +392,7 @@ impl InteractiveLauncher {
             queue,
             stopped,
             home,
+            database,
         })
     }
 }
@@ -382,6 +423,80 @@ impl Launcher for InteractiveLauncher {
             })
             .map_err(|_| LaunchFailure::NotStarted)
     }
+
+    fn repair_finalized(&mut self, store: &mut Store) -> Result<()> {
+        recovery::repair_finalized(store)
+    }
+
+    fn liveness(&mut self, store: &Store, row: &Execution) -> Liveness {
+        match recovery::liveness(store, row) {
+            // Before guest attachment (e.g. at native trust), an exact live
+            // host wrapper is positive obstruction, never proof of absence.
+            Liveness::Unknown if restore_host(store, row).is_ok() => Liveness::Live,
+            state => state,
+        }
+    }
+
+    fn recover(&mut self, store: &mut Store, row: &Execution) -> Result<Recovery> {
+        if !store.dispatched(row.id)? {
+            return Ok(Recovery::NotLaunched);
+        }
+        let Ok(scope) = Scope::load(store, row.id) else {
+            return Ok(Recovery::Unknown);
+        };
+        if let Ok(identity) = GuestIdentity::load(store, row.id) {
+            match identity.liveness(&scope.guest) {
+                Liveness::Absent => return Ok(Recovery::Absent),
+                Liveness::Unknown => return Ok(Recovery::Unknown),
+                Liveness::Live => (),
+            }
+        }
+        let Ok(host) = restore_host(store, row) else {
+            return Ok(Recovery::Unknown);
+        };
+        let Ok(mut monitor) = Monitor::recover(row.id, store, &scope.guest, scope.original_repo)
+        else {
+            return Ok(Recovery::Unknown);
+        };
+        let store = Store::open(&self.database)?;
+        let stopped = self.stopped.clone();
+        thread::Builder::new()
+            .name(format!("desktop-recovered-{}", row.id))
+            .spawn(move || monitor.run(store, host, scope.guest, scope.cwd, stopped))?;
+        Ok(Recovery::Watching)
+    }
+}
+
+fn restore_host(store: &Store, row: &Execution) -> Result<HostTerminal> {
+    let saved = store
+        .launch_state(row.id)?
+        .desktop
+        .context("missing Desktop identity")?;
+    let (desktop, terminal) = Desktop::reattach(serde_json::from_str(&saved)?)?;
+    let process = row
+        .process_ref
+        .as_deref()
+        .context("missing original wrapper")?;
+    let mut fields = process
+        .strip_prefix("wrapper:")
+        .context("invalid wrapper ref")?
+        .split(':');
+    let mut next = || fields.next().context("invalid wrapper ref");
+    let wrapper = super::wrapper::WrapperProcess {
+        pid: next()?.parse()?,
+        started: (next()?.parse()?, next()?.parse()?),
+    };
+    ensure!(
+        wrapper.pid > 1 && fields.next().is_none(),
+        "invalid wrapper ref"
+    );
+    let host = HostTerminal {
+        desktop,
+        terminal,
+        wrapper,
+    };
+    host.live()?;
+    Ok(host)
 }
 
 fn check_startup_budget(claimed_at: i64) -> Result<()> {
@@ -392,6 +507,14 @@ fn check_startup_budget(claimed_at: i64) -> Result<()> {
 }
 
 fn fail(store: &mut Store, id: i64, creating: bool, error: &anyhow::Error) {
+    if store
+        .execution(id)
+        .ok()
+        .flatten()
+        .is_some_and(|row| !row.status.active())
+    {
+        return;
+    }
     let detail = if matches!(
         error.downcast_ref::<ObservationLoss>(),
         Some(ObservationLoss::StartupTimeout)
@@ -679,6 +802,60 @@ impl GuestScope {
         guest_identity(&bytes)
     }
 
+    /// Signal a pidfd only after verifying boot and start ticks. A numeric PID
+    /// is never passed to kill, including when a process is replaced mid-probe.
+    pub(super) fn terminate_guest(&self, pid: u32, identity: &str) -> Result<()> {
+        let (boot, start) = identity
+            .split_once(':')
+            .context("invalid process identity")?;
+        let script = r#"
+import os, signal, sys
+pid, boot, start = sys.argv[1:]
+with open('/proc/sys/kernel/random/boot_id') as f:
+    if f.read().strip() != boot:
+        sys.exit(1)
+fd = os.pidfd_open(int(pid))
+with open('/proc/' + pid + '/stat') as f:
+    fields = f.read().rsplit(') ', 1)[1].split()
+if fields[19] != start or fields[0] == 'Z':
+    sys.exit(1)
+signal.pidfd_send_signal(fd, signal.SIGTERM)
+"#;
+        let (status, _) = self.guest_lifecycle_command(&[
+            "/usr/bin/python3",
+            "-c",
+            script,
+            &pid.to_string(),
+            boot,
+            start,
+        ])?;
+        ensure!(status.success(), "guest termination request unconfirmed");
+        Ok(())
+    }
+
+    fn guest_lifecycle_command(
+        &self,
+        command: &[&str],
+    ) -> Result<(std::process::ExitStatus, Vec<u8>)> {
+        let home = format!(
+            "LIMA_HOME={}",
+            self.lima_home.to_str().context("invalid Lima home")?
+        );
+        let mut args = vec![
+            &*home,
+            self.limactl.to_str().context("invalid Lima executable")?,
+            "shell",
+            "--start=false",
+            "--tty=false",
+            "--workdir",
+            "/",
+            &self.instance,
+            "--",
+        ];
+        args.extend_from_slice(command);
+        bounded_command_for(Path::new("/usr/bin/env"), &args, OBSERVATION_TIMEOUT)
+    }
+
     /// Confirm only the previously verified guest process is no longer running.
     /// A failed probe (including a stopped/unreachable VM) is not confirmation.
     pub(super) fn guest_stopped(&self, pid: u32, identity: &str) -> Result<bool> {
@@ -702,32 +879,15 @@ impl GuestScope {
                 printf 'running\n'
             fi
         "#;
-        let home = format!(
-            "LIMA_HOME={}",
-            self.lima_home.to_str().context("invalid Lima home")?
-        );
-        let (status, bytes) = bounded_command_for(
-            Path::new("/usr/bin/env"),
-            &[
-                &home,
-                self.limactl.to_str().context("invalid Lima executable")?,
-                "shell",
-                "--start=false",
-                "--tty=false",
-                "--workdir",
-                "/",
-                &self.instance,
-                "--",
-                "/bin/sh",
-                "-ec",
-                script,
-                "sh",
-                &pid.to_string(),
-                boot,
-                start,
-            ],
-            OBSERVATION_TIMEOUT,
-        )?;
+        let (status, bytes) = self.guest_lifecycle_command(&[
+            "/bin/sh",
+            "-ec",
+            script,
+            "sh",
+            &pid.to_string(),
+            boot,
+            start,
+        ])?;
         ensure!(status.success(), "guest cleanup could not be verified");
         match bytes.as_slice() {
             b"stopped\n" => Ok(true),
@@ -825,7 +985,7 @@ fn exact_workspace_mount(mounts: &[PathBuf], workspace: &Path) -> bool {
         })
 }
 
-fn directory_identity(path: &Path) -> Result<(u64, u64)> {
+pub(super) fn directory_identity(path: &Path) -> Result<(u64, u64)> {
     let metadata = fs::metadata(path)?;
     ensure!(metadata.is_dir(), "Git common directory is not a directory");
     Ok((metadata.dev(), metadata.ino()))

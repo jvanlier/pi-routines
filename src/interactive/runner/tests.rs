@@ -205,6 +205,7 @@ fn leading_at_prompt_is_recorded_as_non_start_before_queueing() {
         queue,
         stopped: Arc::new(AtomicBool::new(false)),
         home: cwd.clone(),
+        database: cwd.join("fixture.db"),
     };
     let body = format!(
         "+++\nschedule = '0 9 * * *'\ncwd = '{}'\n+++\n@synthetic-path",

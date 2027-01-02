@@ -637,6 +637,12 @@ impl Store {
         Ok(published)
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn outcome_cursor(&self, id: i64) -> Result<Option<(i64, i64, bool)>> {
+        Ok(load(&self.0, id)?
+            .map(|(_, state)| (state.next, state.last_at, state.trust_since.is_some())))
+    }
+
     /// Persisted startup budget. A recognized trust dialog suspends it until
     /// explicitly observed to end; a generic terminal status cannot do so.
     pub fn outcome_startup_deadline(&self, id: i64) -> Result<Option<i64>> {
@@ -657,6 +663,29 @@ impl Store {
         Ok(load(&self.0, id)?.map(|(_, state)| state.timing))
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn note_recovery_gap(&mut self, id: i64, at: i64) -> Result<()> {
+        let tx = self.0.transaction_with_behavior(Immediate)?;
+        let (_, mut state) = load(&tx, id)?.context("assignment has no outcome channel")?;
+        if status(&tx, id)?.active() {
+            // No evidence describes this span, so do not bill it as work or wait.
+            state.last_at = state.last_at.max(at);
+            tx.execute(
+                "UPDATE outcome_receivers SET state = ?2 WHERE execution = ?1",
+                params![id, serde_json::to_string(&state)?],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn inspect_outcomes(&self, id: i64, mount: &Path) -> Result<Channel> {
+        let (token, state) = load(&self.0, id)?.context("assignment has no outcome channel")?;
+        check_mount(&self.0, mount)?;
+        Channel::reopen(mount, state.loader, token)
+    }
+
     /// Atomically deduplicate, persist timing and record status. If writing the
     /// post-commit disarm marker fails, retry the same input or reopen; the DB
     /// state remains final and no further guest evidence can change it.
@@ -665,6 +694,27 @@ impl Store {
         id: i64,
         channel: &Channel,
         input: Observation<'_>,
+    ) -> Result<Applied> {
+        self.record_outcome_inner(id, channel, input, None)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn record_interactive_outcome(
+        &mut self,
+        id: i64,
+        channel: &Channel,
+        input: Observation<'_>,
+        cursor: Option<&str>,
+    ) -> Result<Applied> {
+        self.record_outcome_inner(id, channel, input, cursor)
+    }
+
+    fn record_outcome_inner(
+        &mut self,
+        id: i64,
+        channel: &Channel,
+        input: Observation<'_>,
+        cursor: Option<&str>,
     ) -> Result<Applied> {
         ensure!(
             input.session.is_none_or(valid_session),
@@ -733,6 +783,16 @@ impl Store {
             "UPDATE outcome_receivers SET state = ?2 WHERE execution = ?1",
             params![id, serde_json::to_string(&state)?],
         )?;
+        if let Some(cursor) = cursor {
+            ensure!(
+                state.interactive && status != Status::Stopping,
+                "interactive cursor is no longer active"
+            );
+            tx.execute(
+                "UPDATE executions SET monitor_cursor = ?2 WHERE id = ?1",
+                params![id, cursor],
+            )?;
+        }
         tx.commit()?;
         if state.handoff || decision.status.is_some_and(|s| !s.active()) {
             channel.disarm()?;

@@ -44,26 +44,55 @@ function report(ctx: ExtensionContext, kind: string, extra = {}) {
 export default function (pi: ExtensionAPI) {
   let turn = 0;
   let moving = false;
+  let settled = false;
+  let began = false;
+  let dialogs = 0;
+  let stopTimer: ReturnType<typeof setInterval> | undefined;
   pi.on('session_start', async (event, ctx) => {
+    const interrupted = () => existsSync(join(root, 'interrupt'));
     const parent = ctx.sessionManager.getHeader()?.parentSession;
     const sequence = report(ctx, 'attach', { reason: event.reason, previous: event.previousSessionFile, parent });
-    if (!sequence) return;
     const initial = event.reason === 'startup';
+    if (!sequence && !initial) return;
     const moving = event.reason === 'resume' && parent && parent === event.previousSessionFile;
     if (!initial && !moving) return;
+    // One observer per Pi runtime. Do not retain the old context after /wt-move.
+    if (shared.stopTimer) clearInterval(shared.stopTimer);
+    let requested = false;
+    stopTimer = setInterval(() => {
+      if (stopped()) { clearInterval(stopTimer); return; }
+      if (!interrupted()) return;
+      if (!requested) {
+        requested = true;
+        ctx.abort();
+      }
+      // Idle alone is not proof: startup may not have submitted its initial
+      // input yet, and UI or worktree handoffs can outlive a model turn.
+      if (settled && !moving && !dialogs && ctx.isIdle() && !ctx.hasPendingMessages()) {
+        if (report(ctx, 'interrupted')) clearInterval(stopTimer);
+      }
+    }, 50);
+    shared.stopTimer = stopTimer;
+    stopTimer.unref();
     const marker = join(root, `${initial ? 'attached' : 'replacement'}-${sequence}`);
     // Host uses at most two short probes per identity check, plus bounded
     // Git and database work. The frame gate must outlast those checks.
     const deadline = Date.now() + 35_000;
-    while (!stopped() && !existsSync(marker)) {
-      if (Date.now() >= deadline) { report(ctx, 'missed-attachment'); return; }
+    while (sequence && !stopped() && !interrupted() && !existsSync(marker)) {
+      if (Date.now() >= deadline) { report(ctx, 'missed-attachment'); break; }
       await setTimeout(20);
+    }
+    if (initial && (!sequence || interrupted() || !existsSync(marker))) {
+      // Do not return control to the CLI to submit its pending initial input.
+      // No request is sent to close the terminal or stop the shared VM.
+      ctx.shutdown();
+      await new Promise<never>(() => {});
     }
   });
   // The replacement gate runs before the #8 session hook; the seal runs before
   // the observer's turn-end callback. These are separate evidence channels.
   outcomes(pi);
-  pi.on('turn_start', (_event, ctx) => { report(ctx, 'turn-start', { turn: ++turn }); });
+  pi.on('turn_start', (_event, ctx) => { began = true; settled = false; report(ctx, 'turn-start', { turn: ++turn }); });
   pi.on('turn_end', (event, ctx) => {
     report(ctx, 'turn-end', {
       turn, clean: event.message.role === 'assistant' && !['error', 'aborted'].includes(event.message.stopReason),
@@ -78,10 +107,11 @@ export default function (pi: ExtensionAPI) {
     try { report(ctx, 'move-requested', { target: typeof target === 'string' && target.startsWith('/') ? realpathSync(target) : undefined }); }
     catch { fault('frame'); }
   });
-  pi.on('agent_settled', (event, ctx) => { report(ctx, 'settled', { clean: !event.aborted, moving }); });
-  pi.on('ui_prompt_start', (_event, ctx) => { report(ctx, 'question'); });
-  pi.on('ui_prompt_end', (_event, ctx) => { report(ctx, 'resume'); });
+  pi.on('agent_settled', (event, ctx) => { settled = true; report(ctx, 'settled', { clean: !event.aborted, moving }); });
+  pi.on('ui_prompt_start', (_event, ctx) => { dialogs++; report(ctx, 'question'); });
+  pi.on('ui_prompt_end', (_event, ctx) => { dialogs = Math.max(0, dialogs - 1); report(ctx, 'resume'); });
   pi.on('input', (event, ctx) => {
+    if (!began && existsSync(join(root, 'interrupt'))) return { action: 'handled' as const };
     if (event.source === 'interactive') report(ctx, 'human-input');
   });
 }

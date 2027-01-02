@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Synthetic PiVM/Lima subprocesses. No sockets, Pi, private reads or VM operations.
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 
@@ -8,7 +8,17 @@ const session = 'synthetic-session';
 if (basename(process.argv[1]) === 'limactl') {
   const args = process.argv.slice(2);
   if (!args.includes('--start=false') || !args.includes('--tty=false')) process.exit(2);
+  const terminated = join(process.env.LIMA_HOME, 'guest-terminated');
+  if (args.includes('/usr/bin/python3')) {
+    if (!args.includes('synthetic-cancellable') || args.slice(-3).join(' ') !== '42 00000000-0000-0000-0000-000000000001 1234') process.exit(1);
+    writeFileSync(terminated, 'original guest\n', { flag: 'wx' });
+    process.exit(0);
+  }
   if (args.at(-1) === '1234') {
+    if (args.includes('synthetic-cancellable')) {
+      console.log(existsSync(terminated) ? 'stopped' : 'running');
+      process.exit(0);
+    }
     if (args.includes('synthetic-unknown')) process.exit(1);
     if (args.includes('synthetic-delayed')) {
       try {
@@ -58,6 +68,7 @@ if (scenario === 'trust' || scenario === 'tty') {
       writeFileSync(file, 'synthetic-private evidence\n');
       emit({ ...response, data: { disposition: 'started' } });
       emit({ type: 'turn_start' });
+      if (scenario === 'blocked') continue;
       if (scenario === 'question') {
         emit({ type: 'extension_ui_request', method: 'confirm', message: 'synthetic-private' });
         continue;

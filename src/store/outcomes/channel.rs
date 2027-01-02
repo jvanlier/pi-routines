@@ -225,6 +225,11 @@ impl Channel {
         Ok(Some(seal.result))
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn observer_directory(&self) -> io::Result<File> {
+        open_at(&self.root, "observe", libc::O_RDONLY | libc::O_DIRECTORY)
+    }
+
     pub(crate) fn disarm(&self) -> Result<()> {
         match write(&self.dir, "disarmed", &[]) {
             // Any entry with this name (including a symlink) means closed to the writer.

@@ -55,10 +55,19 @@ impl Failure {
             ("failed" | "failed_unresolved", "interactive worktree handoff timed out") => {
                 Some(Self::HandoffTimeout)
             }
-            ("failed", "restart: no launch intent") => Some(Self::Interrupted),
+            (
+                "failed",
+                "restart: no launch intent"
+                | "restart: external launch was not reserved"
+                | "restart: original guest interrupted and verified absent"
+                | "headless interrupted: original guest verified absent"
+                | "interactive interrupted: original guest verified absent",
+            ) => Some(Self::Interrupted),
             (
                 "failed_unresolved",
-                "launcher could not confirm non-start" | "Desktop allocation or grant uncertain",
+                "launcher could not confirm non-start"
+                | "Desktop allocation or grant uncertain"
+                | "restart: launch remains unconfirmed",
             ) => Some(Self::UncertainStart),
             ("failed_unresolved", _) => Some(Self::UncertainStop),
             ("failed", _) => Some(Self::Terminal),
