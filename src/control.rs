@@ -1,6 +1,8 @@
 //! Owner-only host control. This socket is not part of the guest outcome protocol.
 
 mod inspect;
+mod operations;
+pub use operations::{Offline, launch_agent, offline};
 #[cfg(target_os = "macos")]
 mod native;
 
@@ -35,6 +37,8 @@ use crate::{
 };
 
 const SOCKET: &str = "control.sock";
+const DATABASE: &str = "routines.db";
+const SIDECARS: [&str; 3] = ["-journal", "-wal", "-shm"];
 const REQUEST_LIMIT: usize = 16 * 1024;
 const REPLY_LIMIT: usize = 2 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
@@ -45,6 +49,7 @@ const ACTION_TIMEOUT: Duration = Duration::from_secs(60);
 pub enum Request {
     List {},
     Status {},
+    Pause {},
     History {
         routine: Option<String>,
     },
@@ -234,7 +239,8 @@ impl Daemon {
             Ok(_) => (),
         }
         let directory = private_directory(path)?;
-        let database = directory.join("routines.db");
+        let database = directory.join(DATABASE);
+        let owner = Store::lock_scheduler_at(&database)?;
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -244,15 +250,7 @@ impl Daemon {
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&database)?;
         private_file(&database, &file.metadata()?)?;
-        let owner = Store::lock_scheduler_at(&database)?;
-        for name in ["routines.db-journal", "routines.db-wal", "routines.db-shm"] {
-            let path = directory.join(name);
-            match fs::symlink_metadata(&path) {
-                Ok(metadata) => private_file(&path, &metadata)?,
-                Err(error) if error.kind() == ErrorKind::NotFound => (),
-                Err(error) => return Err(error.into()),
-            }
-        }
+        check_sidecars(&database, true)?;
         Ok(Self {
             directory,
             database,
@@ -299,6 +297,21 @@ impl Daemon {
             .map_err(|_| anyhow::anyhow!("control server panicked"))?;
         result.and(server_result)
     }
+}
+
+fn check_sidecars(database: &Path, allow_private: bool) -> Result<()> {
+    for suffix in SIDECARS {
+        let mut path = database.as_os_str().to_os_string();
+        path.push(suffix);
+        let path = PathBuf::from(path);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if allow_private => private_file(&path, &metadata)?,
+            Ok(_) => bail!("expected a standalone SQLite snapshot without sidecars"),
+            Err(error) if error.kind() == ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
 }
 
 struct RemoveSocket(PathBuf);
@@ -393,6 +406,10 @@ fn dispatch(request: Request, uid: libc::uid_t, sender: &Sender<Event>) -> Resul
     let text = match request {
         Request::List {} => inspect(Query::List)?,
         Request::Status {} => inspect(Query::Status)?,
+        Request::Pause {} => {
+            ask(sender, |reply| Event::Pause { reply })?;
+            "Launches paused durably; existing assignments may still be running".into()
+        }
         Request::History { routine } => {
             inspect(Query::History(routine.map(|id| id.parse()).transpose()?))?
         }

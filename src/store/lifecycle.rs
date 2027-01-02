@@ -18,14 +18,21 @@ impl Store {
             .path()
             .filter(|path| !path.is_empty())
             .context("scheduler needs a file-backed ledger")?;
-        Self::lock_scheduler_at(std::path::Path::new(path))
+        Self::lock_scheduler_at(&std::path::Path::new(path).canonicalize()?)
     }
 
     pub(crate) fn lock_scheduler_at(path: &std::path::Path) -> anyhow::Result<std::fs::File> {
-        use anyhow::Context;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut lock_path = path.canonicalize()?.into_os_string();
-        lock_path.push(".scheduler-lock");
+        use anyhow::{Context, ensure};
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let parent = path
+            .parent()
+            .context("missing ledger directory")?
+            .canonicalize()?;
+        let mut name = path
+            .file_name()
+            .context("missing ledger filename")?
+            .to_os_string();
+        name.push(".scheduler-lock");
         // A separate inode avoids interference with SQLite's own file locks.
         let file = std::fs::OpenOptions::new()
             .read(true)
@@ -33,8 +40,18 @@ impl Store {
             .create(true)
             .truncate(false)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(lock_path)?;
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(parent.join(name))?;
+        let metadata = file.metadata()?;
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        ensure!(
+            metadata.is_file()
+                && metadata.uid() == uid
+                && metadata.mode() & 0o077 == 0
+                && metadata.nlink() == 1,
+            "expected a private owner-only ledger lock"
+        );
         file.try_lock()
             .context("scheduler already owns this ledger or it could not be locked")?;
         Ok(file)

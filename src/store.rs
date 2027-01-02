@@ -18,7 +18,10 @@ const MIGRATIONS: &[&str] = &[
     include_str!("store/003.sql"),
     include_str!("store/004.sql"),
     include_str!("store/005.sql"),
+    include_str!("store/006.sql"),
 ];
+
+pub(crate) mod maintenance;
 
 #[path = "store/notices.rs"]
 pub(crate) mod notices;
@@ -298,9 +301,7 @@ impl Store {
     /// Open a database in a daemon-owned private directory. No source checkout is required.
     pub fn open(path: &Path) -> Result<Self> {
         let mut connection = Connection::open(path)?;
-        connection.busy_timeout(Duration::from_secs(5))?;
-        connection.pragma_update(None, "foreign_keys", true)?;
-        connection.pragma_update(None, "synchronous", "FULL")?;
+        Self::configure(&connection)?;
         let tx = connection.transaction_with_behavior(Immediate)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
         let applied = usize::try_from(version)
@@ -324,8 +325,20 @@ impl Store {
             tx.execute_batch(sql)?;
             tx.pragma_update(None, "user_version", (index + 1) as i64)?;
         }
+        // A new ledger has nothing to dispatch. An upgraded ledger may have a
+        // due tick before it can accept control requests, so leave it paused.
+        if applied == 0 {
+            tx.execute("UPDATE maintenance SET mode = 'running' WHERE id = 1", [])?;
+        }
         tx.commit()?;
         Ok(Self(connection))
+    }
+
+    fn configure(connection: &Connection) -> Result<()> {
+        connection.busy_timeout(Duration::from_secs(5))?;
+        connection.pragma_update(None, "foreign_keys", true)?;
+        connection.pragma_update(None, "synchronous", "FULL")?;
+        Ok(())
     }
 
     /// Replace exactly one source snapshot. `at` is the activation instant, not a tick.

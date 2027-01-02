@@ -17,7 +17,10 @@ use crate::{
     definition::{Definition, RoutineId, parse},
     render::{PreparedPrompt, failure_detail, prepare_manual, prepare_scheduled},
     source::read_committed,
-    store::{self, Claim, DeployedRoutine, DeploymentChanges, EventKind, Status, Store, Trigger},
+    store::{
+        self, Claim, DeployedRoutine, DeploymentChanges, EventKind, Status, Store, Trigger,
+        maintenance::Mode,
+    },
 };
 
 const WALL_GUARD: Duration = Duration::from_secs(60);
@@ -50,6 +53,9 @@ pub enum Event {
     },
     Open {
         execution: i64,
+        reply: Sender<Result<()>>,
+    },
+    Pause {
         reply: Sender<Result<()>>,
     },
     Wake,
@@ -205,10 +211,16 @@ struct Engine<C> {
     store: Store,
     now: C,
     timers: BTreeMap<RoutineId, Timer>,
+    paused: bool,
 }
 
 impl<C: Fn() -> DateTime<Utc>> Engine<C> {
     fn load(mut store: Store, now: C) -> Result<Self> {
+        let mode = store.mode()?;
+        ensure!(
+            mode != Mode::Quarantined,
+            "restored ledger is quarantined; daemon cannot open it"
+        );
         let timers = store
             .routines()?
             .into_iter()
@@ -236,7 +248,12 @@ impl<C: Fn() -> DateTime<Utc>> Engine<C> {
                 "restart: no launch intent",
             )?;
         }
-        Ok(Self { store, now, timers })
+        Ok(Self {
+            store,
+            now,
+            timers,
+            paused: mode == Mode::Paused,
+        })
     }
 
     fn reconcile(&mut self, launcher: &mut impl Launcher) -> Result<()> {
@@ -311,17 +328,25 @@ impl<C: Fn() -> DateTime<Utc>> Engine<C> {
         mut wait: impl FnMut(Duration) -> std::result::Result<Event, RecvTimeoutError>,
     ) -> Result<()> {
         loop {
-            self.dispatch_due(launcher)?;
+            if !self.paused {
+                self.dispatch_due(launcher)?;
+            }
             match wait(self.timeout()) {
                 Ok(Event::Deploy {
                     alias,
                     checkout,
                     reply,
                 }) => {
-                    let _ = reply.send(self.deploy(&alias, &checkout));
+                    let _ = reply.send((|| {
+                        ensure!(!self.paused, "launches paused for maintenance");
+                        self.deploy(&alias, &checkout)
+                    })());
                 }
                 Ok(Event::Manual { id, at, reply }) => {
-                    let _ = reply.send(self.manual(launcher, &id, at.as_deref()));
+                    let _ = reply.send((|| {
+                        ensure!(!self.paused, "launches paused for maintenance");
+                        self.manual(launcher, &id, at.as_deref())
+                    })());
                 }
                 Ok(Event::Cancel { execution, reply }) => {
                     let _ = reply.send(
@@ -363,6 +388,20 @@ impl<C: Fn() -> DateTime<Utc>> Engine<C> {
                         launcher.focus(&self.store, &row)
                     })());
                 }
+                Ok(Event::Pause { reply }) => {
+                    let result = if self.paused {
+                        Ok(())
+                    } else {
+                        self.store.set_mode(Mode::Running, Mode::Paused)
+                    };
+                    let failed = result.is_err();
+                    self.paused = true;
+                    let _ = reply.send(result);
+                    ensure!(
+                        !failed,
+                        "could not persist maintenance pause; scheduler stopped"
+                    );
+                }
                 Ok(Event::Wake) | Err(RecvTimeoutError::Timeout) => {}
                 Ok(Event::Shutdown) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
             }
@@ -370,6 +409,9 @@ impl<C: Fn() -> DateTime<Utc>> Engine<C> {
     }
 
     fn timeout(&self) -> Duration {
+        if self.paused {
+            return WALL_GUARD;
+        }
         let now = (self.now)();
         self.timers
             .values()
