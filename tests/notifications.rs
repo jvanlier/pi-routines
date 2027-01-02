@@ -2,8 +2,8 @@ use pi_routines::{
     definition::RoutineId,
     notifications::{Attempt, Event, Failure, Wait, decide},
     store::{
-        Claim, Definition, EventKind, Evidence, RoutineId as StoreId, Snapshot, Status, Store,
-        Trigger,
+        Claim, Definition, Delivery, EventKind, Evidence, Notice, RoutineId as StoreId, Snapshot,
+        Status, Store, Trigger,
     },
 };
 
@@ -70,6 +70,28 @@ impl Fixture {
 
     fn reopen(&self) -> Store {
         Store::open(&self.root.path().join("test.db")).unwrap()
+    }
+
+    fn current_wait(&self, store: &Store) -> Option<Wait> {
+        Wait::current(
+            &store.execution(self.execution).unwrap().unwrap(),
+            &store.events(self.execution).unwrap(),
+        )
+    }
+
+    fn transition(&self, store: &mut Store, sequence: i64, at: i64, to: Status, unresolved: bool) {
+        store
+            .record(
+                self.execution,
+                Evidence {
+                    sequence,
+                    at,
+                    turn: None,
+                    kind: EventKind::Transition { to, unresolved },
+                    detail: "synthetic lifecycle transition",
+                },
+            )
+            .unwrap();
     }
 
     fn emit(
@@ -162,10 +184,13 @@ fn reminder_is_once_per_current_wait_episode_after_eight_hours() {
     let (fixture, mut store) = Fixture::new();
     let mut sink = Sink::default();
     let mut now = 100;
-    let wait = Wait {
-        episode: 1,
-        since: now,
-    };
+    assert!(
+        store
+            .authorize_launch(fixture.execution, "synthetic-digest", 21)
+            .unwrap()
+    );
+    fixture.transition(&mut store, 1, now, Status::Waiting, false);
+    let wait = fixture.current_wait(&store).unwrap();
     assert_eq!(
         fixture.emit(&mut store, &mut sink, Event::WaitEntered(wait), now),
         Some(Attempt::Delivered)
@@ -191,15 +216,15 @@ fn reminder_is_once_per_current_wait_episode_after_eight_hours() {
         fixture.emit(&mut store, &mut sink, Event::CheckReminder(Some(wait)), now),
         Some(Attempt::Duplicate)
     );
-    // Resumed or finalized: no current episode, even though the old timer is due.
+    // Resume: no current episode, even though the old timer is due.
+    fixture.transition(&mut store, 2, now, Status::Working, false);
+    let resumed = fixture.current_wait(&store);
     assert_eq!(
-        fixture.emit(&mut store, &mut sink, Event::CheckReminder(None), now),
+        fixture.emit(&mut store, &mut sink, Event::CheckReminder(resumed), now),
         None
     );
-    let next = Wait {
-        episode: 2,
-        since: now,
-    };
+    fixture.transition(&mut store, 3, now, Status::Waiting, false);
+    let next = fixture.current_wait(&store).unwrap();
     assert_eq!(
         fixture.emit(&mut store, &mut sink, Event::WaitEntered(next), now),
         Some(Attempt::Delivered)
@@ -216,6 +241,28 @@ fn reminder_is_once_per_current_wait_episode_after_eight_hours() {
     );
     assert_eq!(sink.messages.len(), 4);
     assert!(sink.messages[1].ends_with("still needs input"));
+    fixture.transition(&mut store, 4, now, Status::Failed, false);
+    assert!(fixture.current_wait(&store).is_none());
+}
+
+#[test]
+fn unresolved_finalized_failure_alerts() {
+    let (fixture, mut store) = Fixture::new();
+    assert!(
+        store
+            .authorize_launch(fixture.execution, "synthetic-digest", 21)
+            .unwrap()
+    );
+    fixture.transition(&mut store, 1, 22, Status::Failed, true);
+    let execution = store.execution(fixture.execution).unwrap().unwrap();
+    let events = store.events(fixture.execution).unwrap();
+    let failure = Failure::from_finalized(&execution, &events[0]).unwrap();
+    let mut sink = Sink::default();
+    assert_eq!(
+        fixture.emit(&mut store, &mut sink, Event::Failure(failure), 22),
+        Some(Attempt::Delivered)
+    );
+    assert!(sink.messages[0].ends_with("stop could not be confirmed"));
 }
 
 #[test]
@@ -260,6 +307,11 @@ fn finalized_desktop_non_start_alerts_and_denied_delivery_does_not_retry() {
     assert_eq!(
         fixture.emit(&mut store, &mut sink, Event::Failure(failure), 22),
         Some(Attempt::Duplicate)
+    );
+    // Without a finish callback, a consumed attempt is still durable across restart.
+    assert_eq!(
+        store.delivery(execution.id, Notice::Failure).unwrap(),
+        Some(Delivery::Attempted)
     );
     assert_eq!(store.execution(execution.id).unwrap(), Some(execution));
     assert_eq!(store.claim(ID, 1, TICK, 22).unwrap(), Claim::AlreadyHandled);

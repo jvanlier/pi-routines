@@ -2,6 +2,7 @@
 
 use crate::{
     definition::RoutineId,
+    interactive::DESKTOP_NOT_RUNNING,
     store::{Execution, Notice, Status, StoredEvent},
 };
 
@@ -21,17 +22,19 @@ pub enum Failure {
 impl Failure {
     /// `event` must come from this execution's history, not a guest report.
     pub fn from_finalized(execution: &Execution, event: &StoredEvent) -> Option<Self> {
-        if execution.status != Status::Failed
-            || execution.finalized_at != Some(event.at)
-            || event.kind != "failed"
-        {
+        if execution.status != Status::Failed || execution.finalized_at != Some(event.at) {
             return None;
         }
-        // Match #9's durable reason exactly; never forward stored detail as text.
-        Some(match event.detail.as_str() {
-            "Herdr Desktop is not running; open it before a future run" => Self::DesktopNotRunning,
-            _ => Self::Terminal,
-        })
+        // Match known durable reasons exactly; never forward stored detail as text.
+        match (event.kind.as_str(), event.detail.as_str()) {
+            ("failed_unresolved", _) => Some(Self::UncertainStop),
+            ("failed", DESKTOP_NOT_RUNNING) => Some(Self::DesktopNotRunning),
+            ("failed", "interactive startup timed out before allocation") => {
+                Some(Self::StartupTimeout)
+            }
+            ("failed", _) => Some(Self::Terminal),
+            _ => None,
+        }
     }
 }
 
@@ -41,6 +44,21 @@ pub struct Wait {
     pub episode: i64,
     /// UTC Unix seconds at entry.
     pub since: i64,
+}
+
+impl Wait {
+    /// Use a fresh execution and its sequence-ordered history. Waiting is a
+    /// lifecycle transition, not an inference from an idle or moving terminal.
+    pub fn current(execution: &Execution, history: &[StoredEvent]) -> Option<Self> {
+        if execution.status != Status::Waiting {
+            return None;
+        }
+        let entry = history.iter().rfind(|event| event.kind == "waiting")?;
+        Some(Self {
+            episode: entry.sequence,
+            since: entry.at,
+        })
+    }
 }
 
 pub enum Event {
@@ -110,9 +128,7 @@ pub fn decide(id: &RoutineId, execution: i64, event: Event, now: i64) -> Option<
         Event::Failure(failure) => {
             let reason = match failure {
                 Failure::Terminal => "execution failed",
-                Failure::DesktopNotRunning => {
-                    "Herdr Desktop is not running; open it before a future run"
-                }
+                Failure::DesktopNotRunning => DESKTOP_NOT_RUNNING,
                 Failure::Interrupted => "execution interrupted",
                 Failure::StartupTimeout => "startup timed out",
                 Failure::HeadlessTimeout => "headless execution timed out",
