@@ -629,6 +629,27 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    pub(crate) fn history(
+        &self,
+        id: Option<RoutineId<'_>>,
+        recent_failures: bool,
+        limit: i64,
+    ) -> Result<Vec<Execution>> {
+        let mut query = self.0.prepare(
+            "SELECT * FROM executions
+             WHERE (?1 IS NULL OR (source = ?1 AND name = ?2))
+             AND (NOT ?3 OR (status = 5 AND unresolved = 0))
+             ORDER BY id DESC LIMIT ?4",
+        )?;
+        let (source, name) = id.map(|id| (id.source, id.name)).unzip();
+        Ok(query
+            .query_map(
+                params![source, name, recent_failures, limit],
+                read_execution,
+            )?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// The caller may invoke the launcher only after this returns `true`. A
     /// persisted intent, including one found after a restart, never authorizes replay.
     pub fn authorize_launch(&mut self, id: i64, digest: &str, at: i64) -> Result<bool> {
@@ -862,12 +883,30 @@ impl Store {
         Ok(())
     }
 
-    pub fn events(&self, id: i64) -> Result<Vec<StoredEvent>> {
+    pub(crate) fn lifecycle_times(&self, id: i64) -> Result<Vec<(String, i64)>> {
         let mut query = self.0.prepare(
-            "SELECT sequence, turn, at, kind, value, detail FROM events WHERE execution = ?1 ORDER BY sequence",
+            "SELECT kind, at FROM events WHERE execution = ?1
+             AND kind IN ('starting', 'working', 'waiting', 'stopping', 'succeeded',
+                          'failed', 'failed_unresolved', 'cancelled') ORDER BY sequence",
         )?;
         Ok(query
-            .query_map([id], |row| {
+            .query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn events(&self, id: i64) -> Result<Vec<StoredEvent>> {
+        self.recent_events(id, -1)
+    }
+
+    pub(crate) fn recent_events(&self, id: i64, limit: i64) -> Result<Vec<StoredEvent>> {
+        let mut query = self.0.prepare(
+            "SELECT * FROM (
+                 SELECT sequence, turn, at, kind, value, detail FROM events
+                 WHERE execution = ?1 ORDER BY sequence DESC LIMIT ?2
+             ) ORDER BY sequence",
+        )?;
+        Ok(query
+            .query_map(params![id, limit], |row| {
                 Ok(StoredEvent {
                     sequence: row.get(0)?,
                     turn: row.get(1)?,

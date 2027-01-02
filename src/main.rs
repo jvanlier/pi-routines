@@ -1,19 +1,30 @@
 use std::{
-    env,
+    env, fs,
     io::{self, Write},
     path::Path,
     process::ExitCode,
     time::SystemTime,
 };
 
-use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, Utc};
-use pi_routines::render::preview_file;
+use anyhow::{Context, Result, bail, ensure};
+use chrono::{DateTime, SecondsFormat, Utc};
+use pi_routines::{
+    control::{self, Request},
+    definition::validate_file,
+    render::preview_file,
+};
+
+const USAGE: &str = "usage: pi-routines COMMAND
+  daemon | list | status
+  validate PATH | render FILE [--at TIME]
+  deploy SOURCE PATH | run SOURCE:NAME [--at TIME]
+  history [SOURCE:NAME] | logs ID | open ID | cancel ID
+  resolve ID [--confirm-absent]";
 
 fn main() -> ExitCode {
-    let invoked_at = SystemTime::now().into();
-    match run(invoked_at) {
-        Ok(()) => ExitCode::SUCCESS,
+    match run(SystemTime::now().into()) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
         Err(error) => {
             eprintln!("{error:#}");
             ExitCode::FAILURE
@@ -21,38 +32,144 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(invoked_at: DateTime<Utc>) -> Result<()> {
-    const USAGE: &str = "usage: pi-routines render FILE [--at TIME]";
+fn run(invoked_at: DateTime<Utc>) -> Result<bool> {
     let mut args = env::args_os().skip(1);
-    let Some(command) = args.next() else {
-        return Ok(());
+    let command = args.next();
+    let args: Vec<_> = args.collect();
+    let command = command
+        .as_deref()
+        .map(|value| value.to_str().context(USAGE))
+        .transpose()?;
+    let request = match (command, args.as_slice()) {
+        #[cfg(target_os = "macos")]
+        (Some(pi_routines::interactive::wrapper::MODE), [reference]) => {
+            let reference = reference.to_str().context("invalid wrapper reference")?;
+            pi_routines::interactive::wrapper::run(reference)
+                .map_err(|_| anyhow::anyhow!("Desktop wrapper denied or failed"))?;
+            return Ok(true);
+        }
+        (None | Some("--help" | "-h" | "help"), []) => {
+            println!("{USAGE}");
+            return Ok(true);
+        }
+        (Some("daemon"), []) => {
+            #[cfg(target_os = "macos")]
+            {
+                control::run_native(&control::state_dir()?)?;
+                return Ok(true);
+            }
+            #[cfg(not(target_os = "macos"))]
+            bail!("daemon requires macOS and an owner-verified runner configuration");
+        }
+        (Some("validate"), [path]) => {
+            validate(Path::new(path))?;
+            return Ok(true);
+        }
+        (Some("render"), [file, rest @ ..]) => {
+            let at = at_option(rest)?;
+            let path = Path::new(file);
+            let rendered = preview_file(path, invoked_at, at.as_deref())?;
+            eprintln!("Preview of local file: {:?}", path);
+            io::stdout().lock().write_all(rendered.prompt.as_bytes())?;
+            return Ok(true);
+        }
+        (Some("list"), []) => Request::List {},
+        (Some("status"), []) => Request::Status {},
+        (Some("history"), []) => Request::History { routine: None },
+        (Some("history"), [id]) => Request::History {
+            routine: Some(utf8(id)?),
+        },
+        (Some("deploy"), [alias, path]) => Request::Deploy {
+            alias: utf8(alias)?,
+            checkout: std::path::absolute(path)?,
+        },
+        (Some("run"), [id, rest @ ..]) => Request::Run {
+            routine: utf8(id)?,
+            at: Some(
+                at_option(rest)?
+                    .unwrap_or_else(|| invoked_at.to_rfc3339_opts(SecondsFormat::AutoSi, true)),
+            ),
+        },
+        (Some("logs"), [id]) => Request::Logs {
+            execution: execution(id)?,
+        },
+        (Some("open"), [id]) => Request::Open {
+            execution: execution(id)?,
+        },
+        (Some("cancel"), [id]) => Request::Cancel {
+            execution: execution(id)?,
+        },
+        (Some("resolve"), [id, rest @ ..]) => {
+            ensure!(
+                rest.is_empty() || matches!(rest, [flag] if flag == "--confirm-absent"),
+                "{USAGE}"
+            );
+            Request::Resolve {
+                execution: execution(id)?,
+                confirm_absent: !rest.is_empty(),
+            }
+        }
+        _ => bail!("{USAGE}"),
     };
-    #[cfg(target_os = "macos")]
-    if command == pi_routines::interactive::wrapper::MODE {
-        let reference = args.next().context("missing wrapper reference")?;
-        ensure!(args.next().is_none(), "unexpected wrapper arguments");
-        let reference = reference.to_str().context("invalid wrapper reference")?;
-        return pi_routines::interactive::wrapper::run(reference)
-            .map_err(|_| anyhow::anyhow!("Desktop wrapper denied or failed"));
-    }
-    ensure!(command == "render", "{USAGE}");
-    let file = args.next().context(USAGE)?;
-    let at = if let Some(flag) = args.next() {
-        ensure!(flag == "--at", "{USAGE}");
-        Some(
-            args.next()
-                .context(USAGE)?
-                .into_string()
-                .ok()
-                .context("--at: expected UTF-8 time")?,
-        )
+    let reply = control::request(&control::state_dir()?, &request)?;
+    let text = reply.text.trim_end();
+    if reply.ok {
+        println!("{text}");
     } else {
-        None
-    };
-    ensure!(args.next().is_none(), "{USAGE}");
-    let path = Path::new(&file);
-    let rendered = preview_file(path, invoked_at, at.as_deref())?;
-    eprintln!("Preview of local file: {}", path.display());
-    io::stdout().lock().write_all(rendered.prompt.as_bytes())?;
+        eprintln!("{text}");
+    }
+    Ok(reply.ok)
+}
+
+fn utf8(value: &std::ffi::OsStr) -> Result<String> {
+    Ok(value.to_str().context("expected a UTF-8 argument")?.into())
+}
+
+fn at_option(rest: &[std::ffi::OsString]) -> Result<Option<String>> {
+    match rest {
+        [] => Ok(None),
+        [flag, time] if flag == "--at" => Ok(Some(utf8(time)?)),
+        _ => bail!("{USAGE}"),
+    }
+}
+
+fn execution(id: &std::ffi::OsStr) -> Result<i64> {
+    let id: i64 = utf8(id)?
+        .parse()
+        .context("expected a positive execution ID")?;
+    ensure!(id > 0, "expected a positive execution ID");
+    Ok(id)
+}
+
+fn validate(path: &Path) -> Result<()> {
+    if !fs::symlink_metadata(path)
+        .with_context(|| format!("inspect {path:?}"))?
+        .is_dir()
+    {
+        validate_file(path)?;
+        println!("Validated {path:?}");
+        return Ok(());
+    }
+    let directory = path.join("routines");
+    ensure!(
+        fs::symlink_metadata(&directory)
+            .with_context(|| format!("inspect {directory:?}"))?
+            .is_dir(),
+        "expected a routines/ directory, not a symlink"
+    );
+    let mut files = fs::read_dir(&directory)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    files.retain(|file| file.extension().is_some_and(|ext| ext == "md"));
+    files.sort();
+    let mut invalid = 0;
+    for file in &files {
+        if let Err(error) = validate_file(file) {
+            eprintln!("{error:#}");
+            invalid += 1;
+        }
+    }
+    ensure!(invalid == 0, "{invalid} invalid routine file(s)");
+    println!("Validated {} routine file(s) in {directory:?}", files.len());
     Ok(())
 }

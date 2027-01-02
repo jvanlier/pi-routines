@@ -1,4 +1,4 @@
-//! Opt-in scheduler adapter; no daemon service, control CLI, or default installation.
+//! Opt-in scheduler adapter with no service installation or configuration discovery.
 
 use std::{
     env, fs,
@@ -144,6 +144,7 @@ pub struct InteractiveLauncher {
     stopped: Arc<AtomicBool>,
     home: PathBuf,
     database: PathBuf,
+    config: Arc<Config>,
 }
 
 struct Job {
@@ -177,6 +178,15 @@ pub fn run_both(
     let store = Store::open(&config.database)?;
     let _ledger_lock = store.lock_scheduler()?;
     let database = private_database(&config.database)?;
+    let launcher = both(config, scope)?;
+    crate::notifications::with_native(&database, || scheduler::run_locked(store, launcher, events))
+}
+
+pub(crate) fn both(
+    config: Config,
+    scope: impl Fn(&Path) -> Result<GuestScope> + Send + Sync + 'static,
+) -> Result<impl Launcher> {
+    let database = private_database(&config.database)?;
     let scope = Arc::new(scope);
     let headless = super::headless::HeadlessLauncher::new(
         super::headless::Config {
@@ -190,11 +200,10 @@ pub fn run_both(
         },
     )?;
     let interactive = InteractiveLauncher::new(config, move |cwd| scope(cwd))?;
-    let launcher = super::headless::ModeLauncher {
+    Ok(super::headless::ModeLauncher {
         interactive,
         headless,
-    };
-    crate::notifications::with_native(&database, || scheduler::run_locked(store, launcher, events))
+    })
 }
 
 impl InteractiveLauncher {
@@ -264,9 +273,12 @@ impl InteractiveLauncher {
             .as_ref()
             .map(|_| config.home.canonicalize())
             .transpose()?;
+        let config = Arc::new(config);
+        let worker_config = Arc::clone(&config);
         thread::Builder::new()
             .name("desktop-launch".into())
             .spawn(move || {
+                let config = worker_config;
                 let database = worker_database;
                 // Exactly one coordinator serializes local space selection and create.
                 while let Ok(job) = receiver.recv() {
@@ -395,6 +407,7 @@ impl InteractiveLauncher {
             stopped,
             home,
             database,
+            config,
         })
     }
 }
@@ -441,6 +454,25 @@ impl Launcher for InteractiveLauncher {
             Liveness::Unknown if restore_host(store, row).is_ok() => Liveness::Live,
             state => state,
         }
+    }
+
+    fn focus(&mut self, store: &Store, row: &Execution) -> Result<()> {
+        let reference = row
+            .terminal_ref
+            .as_deref()
+            .context("missing Desktop terminal reference")?;
+        let saved = store
+            .launch_state(row.id)?
+            .desktop
+            .context("missing pinned Desktop identity")?;
+        Desktop::focus_saved(
+            &self.config.desktop_app,
+            &self.config.core_socket,
+            &self.config.desktop_bundle,
+            reference,
+            &saved,
+        )
+        .map_err(|_| anyhow::anyhow!("could not confirm focus of the original Desktop terminal"))
     }
 
     fn recover(&mut self, store: &mut Store, row: &Execution) -> Result<Recovery> {

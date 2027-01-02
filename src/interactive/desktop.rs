@@ -107,18 +107,12 @@ impl Desktop {
         // allocation or restoration is needed to monitor an existing tab.
         let desktop = Self {
             app: PathBuf::new(),
-            core_socket: pin.socket,
-            generation: pin.generation,
+            core_socket: pin.socket.clone(),
+            generation: pin.generation.clone(),
             gui: None,
         };
         let terminal = desktop.observe_terminal(&pin.address)?;
-        ensure!(
-            terminal.pid == pin.pid
-                && terminal.created_ms == pin.created_ms
-                && !terminal.keep
-                && terminal.state == "live",
-            ObservationLoss::Identity
-        );
+        pin.check(&terminal)?;
         Ok((desktop, terminal))
     }
     pub(super) fn connect(
@@ -160,6 +154,19 @@ impl Desktop {
         bundle: &Path,
         lookup: impl FnOnce(&Path, &Path) -> Result<Option<ProcessIdentity>>,
     ) -> Result<Self> {
+        let desktop = Self::registered(app, core_socket, bundle, lookup)?;
+        desktop.app_json(&["ls"])?;
+        desktop.verify_generation(COMMAND_TIMEOUT)?;
+        desktop.check_gui()?;
+        Ok(desktop)
+    }
+
+    fn registered(
+        app: &Path,
+        core_socket: &Path,
+        bundle: &Path,
+        lookup: impl FnOnce(&Path, &Path) -> Result<Option<ProcessIdentity>>,
+    ) -> Result<Self> {
         ensure!(
             app.is_absolute() && bundle.is_absolute(),
             "expected absolute Desktop paths"
@@ -172,11 +179,47 @@ impl Desktop {
             "not the configured Herdr Desktop bundle"
         );
         let gui = lookup(&bundle, &app)?.ok_or(ObservationLoss::DesktopNotRunning)?;
-        let desktop = Self::connect(app, core_socket, Some(gui))?;
-        desktop.app_json(&["ls"])?;
-        desktop.verify_generation(COMMAND_TIMEOUT)?;
-        desktop.check_gui()?;
-        Ok(desktop)
+        Self::connect(app, core_socket, Some(gui))
+    }
+
+    pub(super) fn focus_saved(
+        app: &Path,
+        core_socket: &Path,
+        bundle: &Path,
+        reference: &str,
+        saved: &str,
+    ) -> Result<()> {
+        let pin: TerminalIdentity = serde_json::from_str(saved)?;
+        ensure!(
+            pin.socket == core_socket && pin.address == reference,
+            ObservationLoss::Identity
+        );
+        let desktop = Self::registered(app, core_socket, bundle, registered_gui)?;
+        desktop.focus_pinned(&pin, |args| {
+            desktop.app_json(args)?;
+            desktop.check_gui()
+        })
+    }
+
+    fn focus_pinned(
+        &self,
+        pin: &TerminalIdentity,
+        send: impl FnOnce(&[&str]) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(
+            self.gui.is_some()
+                && self.core_socket == pin.socket
+                && self.generation == pin.generation,
+            ObservationLoss::Identity
+        );
+        pin.check(&self.observe_terminal(&pin.address)?)?;
+        send(&[
+            "do",
+            "pane.focus",
+            &json!({"terminal": pin.address}).to_string(),
+        ])?;
+        pin.check(&self.observe_terminal(&pin.address)?)?;
+        Ok(())
     }
 
     /// Use one coordinator for all creates. A failed create has ambiguous side
@@ -330,6 +373,20 @@ impl Desktop {
                 ObservationLoss::DesktopNotRunning
             );
         }
+        Ok(())
+    }
+}
+
+impl TerminalIdentity {
+    fn check(&self, terminal: &Terminal) -> Result<()> {
+        ensure!(
+            terminal.address == self.address
+                && terminal.pid == self.pid
+                && terminal.created_ms == self.created_ms
+                && !terminal.keep
+                && terminal.state == "live",
+            ObservationLoss::Identity
+        );
         Ok(())
     }
 }
@@ -700,6 +757,54 @@ printf '%s\n' "$1" >> "$(dirname "$0")/commands"
         fs::write(&terminal, snapshot(10).to_string()).unwrap();
         fs::write(cwd.join("generation"), "not-original").unwrap();
         assert!(Desktop::reattach(desktop.pin(&current)).is_err());
+    }
+
+    #[test]
+    fn focus_sends_only_one_pane_focus_to_the_pinned_existing_terminal() {
+        let fixture = tempfile::tempdir_in("/private/tmp").unwrap();
+        let cwd = fixture.path();
+        let socket = fake_core(cwd);
+        let terminal = cwd.join("terminal.json");
+        let pid = std::process::id();
+        let snapshot = |created_ms, state| {
+            json!({"address":"t1", "pid":pid, "created_ms":created_ms,
+                "keep":false, "state":state, "cwd":cwd, "argv":[]})
+            .to_string()
+        };
+        fs::write(&terminal, snapshot(10, "live")).unwrap();
+        let mut desktop = Desktop::connect(PathBuf::new(), &socket, None).unwrap();
+        let pin = desktop.pin(&desktop.observe_terminal("t1").unwrap());
+        assert!(
+            desktop
+                .focus_pinned(&pin, |_| panic!("GUI not ready"))
+                .is_err()
+        );
+        desktop.gui = Some((pid as i32, process_started(pid as i32).unwrap()));
+        let calls = Cell::new(0);
+        desktop
+            .focus_pinned(&pin, |args| {
+                assert_eq!(args, ["do", "pane.focus", r#"{"terminal":"t1"}"#]);
+                calls.set(calls.get() + 1);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(calls.get(), 1);
+        for (created_ms, state) in [(10, "finished"), (20, "live")] {
+            fs::write(&terminal, snapshot(created_ms, state)).unwrap();
+            assert!(
+                desktop
+                    .focus_pinned(&pin, |_| panic!("terminal was lost or replaced"))
+                    .is_err()
+            );
+        }
+        fs::write(&terminal, snapshot(10, "live")).unwrap();
+        fs::write(cwd.join("generation"), "replacement").unwrap();
+        assert!(
+            desktop
+                .focus_pinned(&pin, |_| panic!("original Core is gone"))
+                .is_err()
+        );
+        drop(UnixStream::connect(&socket).unwrap());
     }
 
     #[test]

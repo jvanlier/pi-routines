@@ -67,6 +67,10 @@ impl<I: Launcher, H: Launcher> Launcher for ModeLauncher<I, H> {
         self.interactive.dispatch_is_fenced() && self.headless.dispatch_is_fenced()
     }
 
+    fn focus(&mut self, store: &Store, row: &Execution) -> Result<()> {
+        self.interactive.focus(store, row)
+    }
+
     fn recover(&mut self, store: &mut Store, row: &Execution) -> Result<Recovery> {
         match crate::definition::parse(row.definition.body.as_bytes()) {
             Ok(definition) if definition.interactive => self.interactive.recover(store, row),

@@ -26,7 +26,7 @@ pub enum Event {
     Deploy {
         alias: String,
         checkout: PathBuf,
-        reply: Sender<Result<DeploymentChanges>>,
+        reply: Sender<Result<Deployment>>,
     },
     Manual {
         id: RoutineId,
@@ -44,8 +44,22 @@ pub enum Event {
         independent_verification: Option<String>,
         reply: Sender<Result<()>>,
     },
+    Inspect {
+        query: crate::control::Query,
+        reply: Sender<Result<String>>,
+    },
+    Open {
+        execution: i64,
+        reply: Sender<Result<()>>,
+    },
     Wake,
     Shutdown,
+}
+
+#[derive(Debug)]
+pub struct Deployment {
+    pub revision: String,
+    pub changes: DeploymentChanges,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -53,6 +67,7 @@ pub enum ManualOutcome {
     HandedOff(i64),
     Blocked(i64),
     Failed(i64),
+    Unresolved(i64),
 }
 
 pub struct Launch<'a> {
@@ -108,6 +123,11 @@ pub trait Launcher {
     /// Probe only the original guest, never start it. Errors are inconclusive.
     fn liveness(&mut self, _store: &Store, _row: &store::Execution) -> Liveness {
         Liveness::Unknown
+    }
+
+    /// Focus only the exact existing terminal associated with this assignment.
+    fn focus(&mut self, _store: &Store, _row: &store::Execution) -> Result<()> {
+        anyhow::bail!("no existing Desktop terminal for this execution")
     }
 
     /// Wall time is behind an already consumed tick; automatic runs cannot
@@ -327,6 +347,22 @@ impl<C: Fn() -> DateTime<Utc>> Engine<C> {
                         independent_verification.as_deref(),
                     ));
                 }
+                Ok(Event::Inspect { query, reply }) => {
+                    let _ = reply.send(crate::control::inspect(&self.store, query, (self.now)()));
+                }
+                Ok(Event::Open { execution, reply }) => {
+                    let _ = reply.send((|| {
+                        let row = self
+                            .store
+                            .execution(execution)?
+                            .context("execution not found")?;
+                        ensure!(
+                            row.terminal_ref.is_some(),
+                            "no existing Desktop terminal for this execution"
+                        );
+                        launcher.focus(&self.store, &row)
+                    })());
+                }
                 Ok(Event::Wake) | Err(RecvTimeoutError::Timeout) => {}
                 Ok(Event::Shutdown) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
             }
@@ -343,7 +379,7 @@ impl<C: Fn() -> DateTime<Utc>> Engine<C> {
             .min(WALL_GUARD)
     }
 
-    fn deploy(&mut self, alias: &str, checkout: &Path) -> Result<DeploymentChanges> {
+    fn deploy(&mut self, alias: &str, checkout: &Path) -> Result<Deployment> {
         let candidate = read_committed(alias, checkout)?;
         let routines: Vec<_> = candidate
             .definitions
@@ -365,23 +401,29 @@ impl<C: Fn() -> DateTime<Utc>> Engine<C> {
                 }
             })
             .collect();
-        let (changes, replacement) = self.store.deploy_prepared(
-            store::Snapshot {
-                alias,
-                repository: &candidate.common_dir,
-                revision: &candidate.revision,
-                routines: &routines,
-            },
-            || (self.now)().timestamp(),
-            |rows| {
-                rows.into_iter()
-                    .map(Timer::load)
-                    .collect::<Result<Vec<_>>>()
-            },
-        )?;
+        let (changes, replacement) = self
+            .store
+            .deploy_prepared(
+                store::Snapshot {
+                    alias,
+                    repository: &candidate.common_dir,
+                    revision: &candidate.revision,
+                    routines: &routines,
+                },
+                || (self.now)().timestamp(),
+                |rows| {
+                    rows.into_iter()
+                        .map(Timer::load)
+                        .collect::<Result<Vec<_>>>()
+                },
+            )
+            .with_context(|| format!("source {alias} revision {}", candidate.revision))?;
         self.timers.retain(|id, _| id.source() != alias);
         self.timers.extend(replacement);
-        Ok(changes)
+        Ok(Deployment {
+            revision: candidate.revision,
+            changes,
+        })
     }
 
     fn dispatch_due(&mut self, launcher: &mut impl Launcher) -> Result<()> {
@@ -550,7 +592,11 @@ fn hand_off(
         },
         detail,
     )?;
-    Ok(ManualOutcome::Failed(execution))
+    Ok(if unresolved {
+        ManualOutcome::Unresolved(execution)
+    } else {
+        ManualOutcome::Failed(execution)
+    })
 }
 
 #[cfg(test)]

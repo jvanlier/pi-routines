@@ -1,4 +1,5 @@
 pub mod calendar;
+pub mod control;
 pub mod definition;
 pub mod interactive;
 #[cfg(target_os = "macos")]

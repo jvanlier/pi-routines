@@ -364,7 +364,10 @@ fn activation_changes_and_failed_commit_refresh_only_last_good_timers() {
                 Ok(deploy)
             } else if h.clock.read() < time("2026-07-14T09:02:00Z") {
                 assert_eq!(timeout, Duration::from_secs(30));
-                assert_eq!(result.try_recv().unwrap().unwrap().changed, ["journal"]);
+                assert_eq!(
+                    result.try_recv().unwrap().unwrap().changes.changed,
+                    ["journal"]
+                );
                 h.clock.set("2026-07-14T09:02:00Z");
                 Err(RecvTimeoutError::Timeout)
             } else {
@@ -571,11 +574,7 @@ fn deploy_replaces_only_its_source_and_new_files_start_at_next_tick() {
     git(&a, &["add", "routines/impossible.md"]);
     git(&a, &["commit", "-m", "Add an impossible schedule"]);
     assert!(
-        engine
-            .deploy("a", &a)
-            .unwrap_err()
-            .to_string()
-            .contains("a:impossible: next tick")
+        format!("{:#}", engine.deploy("a", &a).unwrap_err()).contains("a:impossible: next tick")
     );
     assert_eq!(engine.store.routines().unwrap().len(), 2);
     assert_eq!(engine.timers[&untouched].due, deadline);
@@ -584,7 +583,7 @@ fn deploy_replaces_only_its_source_and_new_files_start_at_next_tick() {
     git(&a, &["mv", "routines/journal.md", "routines/new.md"]);
     git(&a, &["commit", "-m", "Rename fixture routine"]);
     h.clock.set("2026-07-13T09:00:00Z");
-    let changes = engine.deploy("a", &a).unwrap();
+    let changes = engine.deploy("a", &a).unwrap().changes;
     assert_eq!(changes.removed, ["journal"]);
     assert_eq!(changes.added, ["new"]);
     assert_eq!(engine.timers[&untouched].row.generation, generation);

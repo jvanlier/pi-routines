@@ -63,7 +63,7 @@ The preceding tick is not the last success. `previous_scheduled_at` is the lates
 
 `run ID` is a new manual assignment with the invocation instant as reference. `run ID --at 2026-07-15T18:00` overrides that instant for one assignment only. Interpret offset-free inputs in the routine timezone. A numeric offset must agree with the routine's timezone: for an ambiguous local time use the offset of the intended occurrence (in Amsterdam, `2026-10-25T02:30+02:00` or `2026-10-25T02:30+01:00`). A nonexistent local time has no valid offset. Use RFC 3339 with seconds and `Z` to specify an absolute UTC instant. Manual runs bypass freshness and never advance the schedule checkpoint. A tick arriving during an active manual run is still skipped for overlap by the scheduler. `render FILE` uses its invocation time just like `run ID`; pass the same `--at` and definition to both for an identical preview. `render` reads local files and labels their origin; `run` uses only the deployed snapshot. The preview is not a deployment.
 
-Implemented at P5: `render FILE [--at TIME]` writes the prompt to stdout and identifies its local file on stderr. Scheduled and manual execution use the same Rust prompt preparation API; dispatch and the deployed `run` command are later milestones.
+`render FILE [--at TIME]` writes the prompt to stdout and identifies its local file on stderr. Preview, scheduled execution, and the deployed `run` command share the same Rust prompt preparation API.
 
 ## Latest-only scheduling
 

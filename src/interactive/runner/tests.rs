@@ -206,6 +206,15 @@ fn leading_at_prompt_is_recorded_as_non_start_before_queueing() {
         stopped: Arc::new(AtomicBool::new(false)),
         home: cwd.clone(),
         database: cwd.join("fixture.db"),
+        config: Arc::new(Config {
+            home: cwd.clone(),
+            database: cwd.join("fixture.db"),
+            desktop_app: cwd.join("unused-app"),
+            desktop_bundle: cwd.join("unused.app"),
+            core_socket: cwd.join("unused.sock"),
+            pivm: cwd.join("unused-pivm"),
+            approved_repositories: Vec::new(),
+        }),
     };
     let body = format!(
         "+++\nschedule = '0 9 * * *'\ncwd = '{}'\n+++\n@synthetic-path",
