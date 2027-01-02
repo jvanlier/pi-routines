@@ -1,4 +1,4 @@
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 
 use super::{Error, EventKind, Immediate, Result, Status, Store};
 
@@ -18,9 +18,13 @@ impl Store {
             .path()
             .filter(|path| !path.is_empty())
             .context("scheduler needs a file-backed ledger")?;
+        Self::lock_scheduler_at(std::path::Path::new(path))
+    }
+
+    pub(crate) fn lock_scheduler_at(path: &std::path::Path) -> anyhow::Result<std::fs::File> {
+        use anyhow::Context;
         use std::os::unix::fs::OpenOptionsExt;
-        let database = std::path::Path::new(path).canonicalize()?;
-        let mut lock_path = database.into_os_string();
+        let mut lock_path = path.canonicalize()?.into_os_string();
         lock_path.push(".scheduler-lock");
         // A separate inode avoids interference with SQLite's own file locks.
         let file = std::fs::OpenOptions::new()
@@ -42,7 +46,7 @@ impl Store {
             "SELECT status, dispatch_started, unresolved, intent_at IS NOT NULL FROM executions WHERE id = ?1",
             [id],
             |row| Ok((Status::read(row, "status")?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )?;
+        ).optional()?.ok_or(Error::NoExecution)?;
         let result = if unresolved {
             Cancellation::Unresolved
         } else if !status.active() {
