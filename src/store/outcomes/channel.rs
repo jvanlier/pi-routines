@@ -39,6 +39,14 @@ struct Ready {
     session: String,
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HeadlessIdentity {
+    pub session: String,
+    pub pid: u32,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Report {
@@ -155,6 +163,25 @@ impl Channel {
             .join(ENTRY)
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn headless_extension(&self) -> Result<PathBuf> {
+        write(
+            &self.root,
+            "headless.ts",
+            include_bytes!("../../../extensions/outcomes/headless.ts"),
+        )?;
+        Ok(self.extension().with_file_name("headless.ts"))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn headless_identity(&self) -> Result<Option<HeadlessIdentity>> {
+        match open_at(&self.root, "headless-fault", libc::O_RDONLY) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            _ => anyhow::bail!("headless runtime changed"),
+        }
+        Self::read_from(&self.root, "headless-ready.json")
+    }
+
     pub(super) fn ready(&self, session: &str) -> Result<()> {
         let ready: Ready = self
             .read("ready.json")?
@@ -209,7 +236,11 @@ impl Channel {
     }
 
     fn read<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>> {
-        let file = match open_at(&self.dir, name, libc::O_RDONLY) {
+        Self::read_from(&self.dir, name)
+    }
+
+    fn read_from<T: DeserializeOwned>(dir: &File, name: &str) -> Result<Option<T>> {
+        let file = match open_at(dir, name, libc::O_RDONLY) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             result => result?,
         };

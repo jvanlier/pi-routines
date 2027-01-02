@@ -1,6 +1,10 @@
 pub mod calendar;
 pub mod definition;
 pub mod interactive;
+#[cfg(target_os = "macos")]
+pub mod headless {
+    pub use crate::interactive::headless::{Config, HeadlessLauncher, ModeLauncher};
+}
 pub mod render;
 pub mod scheduler;
 pub mod source;

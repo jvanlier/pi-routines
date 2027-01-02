@@ -1,0 +1,11 @@
+# P10: Headless adapter qualification
+
+## Observed offline
+
+Synthetic PiVM and Lima subprocesses exercised the production adapter with real pipes, scoped outcome records and temporary SQLite state. The trace matrix covers correlated success and exit; missing, invalid, and explicit failure reports; questions and needs-attention reports; bare trust and TTY requests; aborted turns and settles; malformed RPC, miscorrelation and runtime replacement; nonzero exit and crash; and both a still-live and an unobservable guest after launcher exit. Assertions also cover sanitized evidence, retained session references, one multiline delivery, and restart without replay. Controlled-clock checks exercise ten minutes from claim to first work and both the default and overridden runtime budgets after a forward jump, including exact deadline boundaries. The subprocesses are fixtures, not a VM or proof about launchd supervision.
+
+## Blocked live checks
+
+No PiVM session, Herdr interaction, live sleep/wake, or disposable launchd service was started for P10. On a separately authorized, logged-in Mac, use a fresh synthetic workspace with the approved mount plan and a disposable launchd scope. Confirm that PiVM RPC starts without requiring Herdr or raising a trust/TTY popup, that one multiline prompt gets one session, and that orderly EOF gives both exit status zero and independently verified guest termination. Exercise authenticated process identification, stop and inspection without accepting raw prompt or diagnostic contents. Independently observe guest liveness after killing a disposable daemon mid-run under launchd, and check that restart does not resend. Confirm actual guest state even if the host launcher disappears. If the original guest is unreachable, keep exclusion until reconciliation; do not infer cleanup or restore a session from absence of launcher evidence.
+
+Use the constraints in the [P3 probe notes](outcomes.md#repeating-the-live-experiment-safely). The earlier P3 observations do not qualify this adapter or authorize a new live run. Session reopening without replay, production mount/version compatibility, and launcher/guest teardown timing remain unqualified for this adapter. Do not register permanent startup or point tests at real routine sources.

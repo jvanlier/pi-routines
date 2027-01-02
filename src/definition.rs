@@ -160,7 +160,10 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Definition> {
         (true, None) => None,
         (false, timeout) => {
             let duration = parse_duration("timeout", timeout.unwrap_or("4h"))?;
-            ensure!(!duration.is_zero(), "timeout: expected a positive duration");
+            ensure!(
+                !duration.is_zero() && duration.as_secs() < i64::MAX as u64,
+                "timeout: expected a positive duration representable in whole seconds"
+            );
             Some(duration)
         }
     };
